@@ -217,8 +217,60 @@ pub(super) enum MoeExpertFormat {
     },
 }
 
+/// Byte lengths of one MoE layer's routed-expert tensors, recorded when that layer's
+/// shard is host-resident (loaded into device-mapped host DRAM by `--offload-moe-layers`).
+///
+/// The prefill grouped GEMM re-reads expert weights once per token tile; over NVLink2
+/// (44 GB/s) that is ~40x slower than VRAM. With this descriptor the runner copies the
+/// layer's shard into a VRAM staging buffer once per forward pass instead.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct MoeHostStage {
+    pub w13_codes: usize,
+    pub w13_scales: usize,
+    pub w13_gscales: usize,
+    pub w2_codes: usize,
+    pub w2_scales: usize,
+    pub w2_gscales: usize,
+}
+
+impl MoeHostStage {
+    /// 256B-aligned byte offsets of the six tensors inside the VRAM staging buffer.
+    #[inline]
+    pub(super) fn offsets(&self) -> [usize; 6] {
+        let lens = [
+            self.w13_codes,
+            self.w13_scales,
+            self.w13_gscales,
+            self.w2_codes,
+            self.w2_scales,
+            self.w2_gscales,
+        ];
+        let mut out = [0usize; 6];
+        let mut cur = 0usize;
+        for (i, n) in lens.iter().enumerate() {
+            out[i] = cur;
+            cur = (cur + *n + 255) & !255;
+        }
+        out
+    }
+
+    /// Total VRAM staging bytes needed for this layer.
+    #[inline]
+    pub(super) fn total(&self) -> usize {
+        let offs = self.offsets();
+        let last = offs[5] + self.w2_gscales;
+        (last + 255) & !255
+    }
+}
+
+/// Minimum tokens per forward before the prefill path stages expert shards into VRAM.
+/// Below this the MoE touches only a handful of experts and direct zero-copy reads win.
+pub(super) const MOE_HOST_STAGE_MIN_TOKENS: i32 = 96;
+
 pub(super) struct MoeExpertsWeights {
     pub(super) gate: LinearWeight,
+    /// Set when this layer's routed-expert shard lives in device-mapped host DRAM.
+    pub(super) host_stage: Option<MoeHostStage>,
     pub(super) format: MoeExpertFormat,
     pub(super) shared_gate: Option<LinearWeight>,
     pub(super) shared_gate_up: Option<LinearWeight>,

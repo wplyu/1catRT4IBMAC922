@@ -1,3 +1,7 @@
+> **本文件是上游 1CatRT 的原版 README（未改动正文）**。
+> 本仓库是它的 **AC922 分支** `ac922-tp3-v13`：
+> 主页 **[README.md](README.md)** ｜ 部署说明书 **[MANUAL.md](MANUAL.md)** ｜
+> 相对上游的改动 `git diff fde0f25..ac922-tp3-v13 --stat`。
 <pre align="center">
  ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
 █▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;

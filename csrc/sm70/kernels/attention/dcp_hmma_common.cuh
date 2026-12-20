@@ -26,13 +26,21 @@ __host__ __device__ __forceinline__ int32_t dcp_pow2_shift(int32_t x) {
   return s;
 }
 
+// Power-of-two dcp_size keeps the mask/shift fast path; any other dcp_size (e.g. TP3 ->
+// dcp_size 3) gets the sentinel -1 so `dcp_filter_block` takes the exact modulo path.
+__host__ __device__ __forceinline__ int32_t dcp_shift_code(int32_t dcp_size) {
+  return ((dcp_size & (dcp_size - 1)) == 0) ? dcp_pow2_shift(dcp_size) : -1;
+}
+
 __device__ __forceinline__ int32_t dcp_filter_block(
     int32_t vb, int32_t dcp_mask, int32_t dcp_shift, int32_t dcp_rank,
     int32_t virtual_dummy_block, int32_t phys_dummy_block) {
   if (vb < 0) return -1;
   if (vb == virtual_dummy_block) return phys_dummy_block;
-  if ((vb & dcp_mask) == dcp_rank) return vb >> dcp_shift;
-  return -1;
+  if (dcp_mask == 0) return vb;
+  if (dcp_shift >= 0) return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
+  const int32_t dcp_size = dcp_mask + 1;  // non-power-of-two: exact modulo/division
+  return ((vb % dcp_size) == dcp_rank) ? (vb / dcp_size) : -1;
 }
 
 // Explicit scalar register vectors so NVCC never allocates dynamic-indexed local memory (lmem == 0).

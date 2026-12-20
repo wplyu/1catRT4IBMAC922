@@ -1,0 +1,27 @@
+[Unit]
+Description=1CatRT Qwen4-35B-A3B TP3 inference service (GPU0-2, :18000)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wade
+Group=wade
+WorkingDirectory=/home/wade/1catrt/src/crates
+ExecStart=/usr/local/bin/qwen4-tp3-run.sh
+Restart=on-failure
+RestartSec=15
+# 冷启动代价：pack 与 PLE 都在机械盘上（/disk2 87 MB/s、/disk1 52 MB/s），
+# 页缓存被清掉后冷读 26.5 GB 约需 300 s，加上初始化会超过 300 s 的旧上限。
+# 300 -> 600：热缓存启动 ~40 s，冷缓存启动 ~5-6 分钟，都要能起来。
+TimeoutStartSec=600
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=60
+SuccessExitStatus=143
+LimitMEMLOCK=infinity
+LimitSTACK=infinity
+
+[Install]
+WantedBy=multi-user.target
+

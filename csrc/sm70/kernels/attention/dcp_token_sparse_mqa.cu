@@ -1260,7 +1260,7 @@ OnecatStatus dispatch_dcp_token_sparse_mqa(
     const OnecatDcpTokenSparseMqaDesc* d, int dev, cudaStream_t cu_stream) {
   constexpr int32_t kHeadDim = 256;
   const int32_t dcp_mask = d->dcp_size - 1;
-  const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
+  const int32_t dcp_shift = onecat::dcp_detail::dcp_shift_code(d->dcp_size);
   const int32_t blk_shift = compute_pow2_shift(d->block_size);
   const int32_t topk_stride =
       (d->topk_stride > 0) ? d->topk_stride : d->top_k;

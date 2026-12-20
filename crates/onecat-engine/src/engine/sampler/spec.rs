@@ -17,6 +17,7 @@ use onecat_ops::{
 use crate::request::{MAX_TOP_LOGPROBS, SamplingParams, TokenLogprobInfo, TokenMaskProvider};
 use crate::scheduler::PenaltyHistoryCsr;
 
+use super::vocab_gather;
 use super::{
     SEED_STEP_MIX, SPARSE_TOPK_K, SamplerBuffers, apply_penalties_bias_and_mask, shard_vocab_range,
     try_gather_shortlist, validate_seeds,
@@ -108,7 +109,9 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
             sb.max_rows
         );
     }
-    let (local_vocab, vocab_offset) = shard_vocab_range(vocab_size, rank, world_size, sharded);
+    let shards = vocab_gather::uneven_shards(vocab_size, world_size, sharded);
+    let (local_vocab, vocab_offset) =
+        vocab_gather::vocab_range(shards.as_deref(), vocab_size, rank, world_size, sharded);
     apply_penalties_bias_and_mask(
         sess,
         rank,
@@ -173,12 +176,19 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
     };
     let full_v = vocab_size as usize;
     let local_v = local_vocab as usize;
+    // Uneven vocab shards: gather with the widest shard count into a padded scratch row and
+    // compact on device (the uniform-count SM70 all_gather cannot express uneven slices, and
+    // host-blocking P2P send/recv drains the pipeline on every verify row).
+    let padded_widths = vocab_gather::padded_widths(shards.as_deref(), world_size);
+    let pad_bytes = padded_widths
+        .map(|(_, padded_v)| chunk_rows_cap * padded_v * 2)
+        .unwrap_or(0);
     let full_logits_guard = if need_gather {
         let mut guard = sb
             .d_full_spec_logits
             .lock()
             .map_err(|_| anyhow::anyhow!("SamplerBuffers d_full_spec_logits lock poisoned"))?;
-        let need_bytes = chunk_rows_cap * full_v * 2;
+        let need_bytes = chunk_rows_cap * full_v * 2 + pad_bytes;
         if guard.as_ref().is_none_or(|b| b.len() < need_bytes) {
             *guard = Some(sess.alloc_buffer(need_bytes)?);
         }
@@ -249,7 +259,15 @@ pub(in crate::engine) fn execute_sparse_spec_rejection_masked(
             for r in 0..chunk_rows {
                 let src = DevicePtr::from_raw(logits_ptr).byte_add((row_start + r) * local_v * 2);
                 let dst = DeviceMutPtr::from_buf_offset(full_buf, r * full_v * 2);
-                ops_comm::all_gather(c, src, dst, local_v, dt, stream)?;
+                if let Some((max_shard, padded_v)) = padded_widths {
+                    let pad_row =
+                        DeviceMutPtr::from_buf_offset(full_buf, chunk_rows_cap * full_v * 2 + r * padded_v * 2);
+                    ops_comm::all_gather_row_padded(
+                        c, src, pad_row, dst, max_shard, full_v, 2, dt, stream,
+                    )?;
+                } else {
+                    ops_comm::all_gather(c, src, dst, local_v, dt, stream)?;
+                }
             }
             full_buf.as_ptr()
         } else {

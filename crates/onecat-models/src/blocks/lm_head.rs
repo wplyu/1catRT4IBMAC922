@@ -96,6 +96,8 @@ pub struct UnifiedLmHead {
     pub d_last_hidden: DeviceBuffer,
     pub d_logits: DeviceBuffer,
     pub d_full_logits: DeviceBuffer,
+    /// Scratch for the widest-shard `all_gather` of uneven vocabulary shards.
+    pub d_gather_pad: DeviceBuffer,
     pub d_local_max_vals: DeviceBuffer,
     pub d_local_max_ids: DeviceBuffer,
     pub d_gather_max_vals: DeviceBuffer,
@@ -131,12 +133,32 @@ impl UnifiedLmHead {
         } else {
             0
         };
+        // Widest-shard gather reads `max_shard` elements from a row of `vocab_local`, so keep
+        // one extra shard of slack after the last row.
+        let logits_bytes = logits_bytes
+            + if active && cfg.sharded && cfg.tp_size > 1 {
+                max_vocab_shard(cfg.vocab_size, cfg.tp_size)
+                    .map(|m| m * 2)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
         let d_logits = sess.alloc_buffer(logits_bytes)?;
         let d_full_logits = sess.alloc_buffer(if active && cfg.sharded && cfg.tp_size > 1 {
             max_full_rows * (cfg.vocab_size as usize) * 2
         } else {
             0
         })?;
+        // Uneven vocabulary shards gather with the widest shard count and are compacted after.
+        let d_gather_pad = sess.alloc_buffer(
+            match (active && cfg.sharded && cfg.tp_size > 1)
+                .then(|| max_vocab_shard(cfg.vocab_size, cfg.tp_size))
+                .flatten()
+            {
+                Some(max_shard) => max_full_rows * (max_shard * cfg.tp_size) * 2,
+                None => 0,
+            },
+        )?;
         let d_local_max_vals = sess.alloc_zeroed(max_logit_rows * 4, stream)?;
         let d_local_max_ids = sess.alloc_zeroed(max_logit_rows * 4, stream)?;
         let d_gather_max_vals = sess.alloc_zeroed(cfg.tp_size * max_logit_rows * 4, stream)?;
@@ -169,6 +191,7 @@ impl UnifiedLmHead {
             d_last_hidden,
             d_logits,
             d_full_logits,
+            d_gather_pad,
             d_local_max_vals,
             d_local_max_ids,
             d_gather_max_vals,
@@ -684,17 +707,38 @@ impl UnifiedLmHead {
             }
             let comm_ref = require_comm(comm, "gather_full_logits_range")?;
             let local_v = self.vocab_local as usize;
+            // Uneven vocab shards (TP3) cannot use the uniform-count SM70 all_gather: gather with
+            // the widest shard count into the padded scratch row, then compact on device.
+            let max_shard = uneven_vocab_shards(self.vocab_size, self.tp_size)
+                .map(|w| w.into_iter().max().unwrap_or(0))
+                .filter(|&m| m > 0 && self.d_gather_pad.len() >= num_rows * m * self.tp_size * 2);
+            let padded_v = max_shard.map(|m| m * self.tp_size);
             for r in 0..num_rows {
                 let src = DevicePtr::from_buf_offset(&self.d_logits, (row_start + r) * local_v * 2);
                 let dst = DeviceMutPtr::from_buf_offset(&self.d_full_logits, r * full_v * 2);
-                ops_comm::all_gather(
-                    comm_ref,
-                    src,
-                    dst,
-                    local_v,
-                    OnecatDtype::ONECAT_DTYPE_FP16,
-                    stream,
-                )?;
+                if let (Some(m), Some(pv)) = (max_shard, padded_v) {
+                    let pad_row = DeviceMutPtr::from_buf_offset(&self.d_gather_pad, r * pv * 2);
+                    ops_comm::all_gather_row_padded(
+                        comm_ref,
+                        src,
+                        pad_row,
+                        dst,
+                        m,
+                        full_v,
+                        2,
+                        OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                } else {
+                    ops_comm::all_gather(
+                        comm_ref,
+                        src,
+                        dst,
+                        local_v,
+                        OnecatDtype::ONECAT_DTYPE_FP16,
+                        stream,
+                    )?;
+                }
             }
             Ok(self.d_full_logits.as_ptr())
         } else {
@@ -721,6 +765,30 @@ impl UnifiedLmHead {
         }
         self.gather_full_logits_range(comm, 0, num_rows as usize, stream)
     }
+}
+
+/// Per-rank vocabulary widths when the packed LM head uses the packer's **uneven** vocab
+/// split (`onecat_weights::tp3_shard::vocab_split`, e.g. Qwen4 TP3 = [82774, 82774, 82772]).
+/// `None` for unsharded heads and for even splits, where the uniform `all_gather` stays in use.
+fn uneven_vocab_shards(vocab_size: i32, tp_size: usize) -> Option<Vec<usize>> {
+    if tp_size < 2 || vocab_size <= 0 {
+        return None;
+    }
+    let total = vocab_size as usize;
+    let widths = onecat_weights::tp3_shard::vocab_split(total, tp_size).ok()?;
+    if widths.len() != tp_size || widths.iter().sum::<usize>() != total {
+        return None;
+    }
+    if widths.iter().all(|&w| w == widths[0]) {
+        return None;
+    }
+    Some(widths)
+}
+
+/// Widest uneven vocabulary shard (`max(shards)`) for this head, or `None` for even splits.
+#[inline]
+fn max_vocab_shard(vocab_size: i32, tp_size: usize) -> Option<usize> {
+    uneven_vocab_shards(vocab_size, tp_size).map(|w| w.into_iter().max().unwrap_or(0))
 }
 
 /// Finishes an N-gram speculative verify round's LM-head step (exact logits or greedy argmax+D2H).

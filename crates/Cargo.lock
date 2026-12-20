@@ -1336,6 +1336,7 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "onecat-ops",
+ "onecat-weights",
  "serde",
  "serde_json",
  "thiserror",

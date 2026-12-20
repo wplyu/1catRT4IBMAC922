@@ -499,17 +499,31 @@ pub(super) fn capture_mtp_bucket_lockstep(
 pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankInitReport)> {
     let init_res = (|| -> Result<_> {
         ctx.sess.bind_thread()?;
+        // Pre-warm cuBLAS FP16 GEMM on this rank's device BEFORE any P2P collective spins:
+        // the legacy `cublasGemmEx` path lazily loads the cuBLASLt kernel library through
+        // `cuLibraryLoadData`, which grabs the process-wide CUDA driver context rwlock.
+        // If a peer rank's P2P kernel is already spinning on a barrier at that moment the
+        // load never returns and every other rank blocks on the same lock (deadlock).
+        if let Err(e) = prewarm_cublas_fp16(&ctx.sess) {
+            warn!("prewarm_cublas_fp16 failed (non-fatal): {e:#}");
+        }
 
         // Start optional rank-local sidecar page-cache warm-up BEFORE WeightArena loading
         // so large host sidecar warm-up overlaps 100% with parallel `.1cw` H2D load.
         start_rank_sidecar_prefetch(&ctx.model_cfg, &ctx.config.pack_dir, ctx.rank);
 
+        // MoE expert-shard host offload (e.g. ONECAT_OFFLOAD_MOE_LAYERS=0-9, all, 0-9,mtp):
+        // the named layers' routed experts live in device-mapped node DRAM instead of VRAM,
+        // so the freed VRAM goes to the shared KV pool (long-context TP3 deployment).
+        let offload_moe_layers =
+            onecat_weights::loader::offload_moe_layers_from_env(ctx.model_cfg.num_hidden_layers)?;
         let load_opts = LoadOptions {
             loader_threads: ctx.config.loader_threads,
             ring_slots: 4,
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: ctx.config.repack_qpn2_on_load,
             strict_plan: ctx.config.strict_plan,
+            offload_moe_layers,
         };
 
         let arena = WeightArena::load_rank(
@@ -525,10 +539,20 @@ pub(super) fn rank_worker_init(ctx: &RankCtx) -> Result<(ActiveRankState, RankIn
         let mut rank_plan = ctx.plan.clone();
         let after_load = device_query(ctx.sess.device_id())?;
         rank_plan.vram = ctx.plan.vram.for_loaded_rank(
-            arena.manifest.arena_bytes,
+            arena.arena_bytes() as u64,
+            arena.host_arena_bytes() as u64,
             after_load.free_vram_bytes,
             ctx.plan.block_size,
         );
+        if arena.host_arena_bytes() > 0 {
+            info!(
+                rank = ctx.rank,
+                vram_weights_gb = format_args!("{:.2}", arena.arena_bytes() as f64 / 1e9),
+                host_weights_gb = format_args!("{:.2}", arena.host_arena_bytes() as f64 / 1e9),
+                kv_blocks = rank_plan.vram.num_kv_blocks,
+                "weight arena split: MoE expert shards resident in device-mapped host DRAM"
+            );
+        }
         let runner = build_model_runner(&ctx.sess, arena, &ctx.model_cfg, &rank_plan, ctx.rank)?;
         // Different ranks may downsize the draft batch differently. Capture exactly the same
         // set of graphs on every rank or a larger rank can deadlock at its next barrier.
@@ -792,4 +816,49 @@ mod tests {
         );
         assert_eq!(resolve_spec_capture_widths(4, true, vec![]), vec![4]);
     }
+}
+
+/// Forces the one-time cuBLAS/cuBLASLt library load for this rank's device while the GPUs are
+/// quiescent (no P2P collective in flight). See the call site for why this must happen early.
+fn prewarm_cublas_fp16(sess: &Session) -> Result<()> {
+    use onecat_ops::DeviceBuffer;
+    use onecat_ops::linear::gemm_fp16;
+    use onecat_ops::OnecatGemmFp16Desc;
+
+    let stream = sess.compute_stream();
+    // Max extents across the shapes below: m <= 32 rows, n <= 2048, k <= 2048.
+    let a = DeviceBuffer::alloc(sess, 32 * 2048 * 2)?;
+    let b = DeviceBuffer::alloc(sess, 2048 * 2048 * 2)?;
+    let c = DeviceBuffer::alloc(sess, 32 * 2048 * 2)?;
+    let shapes: [(i32, i32, i32); 6] = [
+        (1, 256, 2048),
+        (5, 256, 2048),
+        (8, 256, 2048),
+        (16, 2048, 2048),
+        (5, 2048, 512),
+        (32, 256, 2048),
+    ];
+    for accum in [false, true] {
+        for (m, n, k) in shapes {
+            let desc = OnecatGemmFp16Desc {
+                a: a.as_ptr(),
+                b: b.as_ptr(),
+                bias: std::ptr::null(),
+                c: c.as_mut_ptr(),
+                m,
+                n,
+                k,
+                alpha: 1.0,
+                beta: 0.0,
+                out_fp32: false,
+                accumulate_fp32: accum,
+            };
+            gemm_fp16(sess, &desc, stream)?;
+        }
+    }
+    stream_sync(stream)?;
+    drop(a);
+    drop(b);
+    drop(c);
+    Ok(())
 }

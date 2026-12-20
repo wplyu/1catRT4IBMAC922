@@ -68,7 +68,14 @@ impl Qwen4ExecView<'_> {
             routed_scaling_factor: 1.0,
             logits_fp32: false,
         };
-        ops_moe::moe_router_topk(&router_desc, stream)
+        ops_moe::moe_router_topk(&router_desc, stream)?;
+        super::route_stats::record(
+            &sc.d_expert_ids,
+            num_tokens,
+            sh.top_k,
+            sh.num_experts,
+            stream,
+        )
     }
 
     /// Computes optional shared-expert output into `self.scratch.d_shared_out` and optional
@@ -416,6 +423,7 @@ impl Qwen4ExecView<'_> {
                 moe,
                 mlp_in_ptr,
                 rs_out_dst,
+                moe.host_stage,
                 *w13_codes,
                 *w13_scales,
                 *w13_gscales,
@@ -725,6 +733,7 @@ impl Qwen4ExecView<'_> {
                     stream,
                 )?
             };
+            super::prof::mark_sub(stream, "moe_post");
             Ok(PostMlpHcState {
                 hc_mix_done: false,
                 hc_norm_done: nd,

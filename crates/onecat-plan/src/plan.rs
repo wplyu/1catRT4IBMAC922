@@ -95,6 +95,23 @@ impl SM70ExecutionPlan {
                 return ratio;
             }
         }
+        // TP3-style uneven TP (tp not a multiple of kv heads): every rank already holds ALL kv
+        // heads, so DCP shards the SEQUENCE instead of the heads. Opt-in only
+        // (`ONECAT_DCP_NONPOW2=1`): the SM70 DCP kernels accept a non-power-of-two dcp_size,
+        // but the uneven q-head mapping ([6,6,4]) is not wired yet, so this stays off by
+        // default and the production TP3 plan keeps dcp_size=1.
+        if matches!(model_cfg.family, ModelFamily::Qwen4Moe)
+            && model_cfg.num_experts > 0
+            && model_cfg.num_key_value_heads > 0
+            && model_cfg.num_key_value_heads < tp_size
+            && !tp_size.is_multiple_of(model_cfg.num_key_value_heads)
+            && matches!(
+                std::env::var("ONECAT_DCP_NONPOW2").as_deref(),
+                Ok("1") | Ok("true")
+            )
+        {
+            return tp_size;
+        }
         1
     }
 
@@ -148,8 +165,8 @@ impl SM70ExecutionPlan {
         scheduler: SchedulerPolicyConfig,
     ) -> Result<Self> {
         scheduler.validate()?;
-        if !matches!(config.tp_size, 1 | 2 | 4 | 8) {
-            bail!("tp_size must be 1, 2, 4, or 8 (got {})", config.tp_size);
+        if !matches!(config.tp_size, 1 | 2 | 3 | 4 | 8) {
+            bail!("tp_size must be 1, 2, 3, 4, or 8 (got {})", config.tp_size);
         }
         if config.pp_size == 0 {
             bail!("pp_size must be >= 1");
@@ -271,51 +288,89 @@ impl SM70ExecutionPlan {
             }
         }
 
-        // 3. Validate model head & FFN sharding divisibility
-        if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
-            bail!(
-                "num_attention_heads ({}) not divisible by tp_size ({})",
+        // 3. Validate model head & FFN sharding geometry.
+        // Qwen4Moe supports uneven TP (TP3 = 6+6+4 q-heads with fully replicated KV heads);
+        // validate it with the same TpPlan the packer uses. Other families keep the classic
+        // divisibility gates.
+        if matches!(model_cfg.family, ModelFamily::Qwen4Moe) {
+            let tp_plan = onecat_weights::tp3_shard::TpPlan::new(
                 model_cfg.num_attention_heads,
-                config.tp_size
-            );
-        }
-        if model_cfg.num_key_value_heads >= config.tp_size {
-            if !model_cfg.num_key_value_heads.is_multiple_of(config.tp_size) {
+                model_cfg.num_key_value_heads,
+                model_cfg.moe_intermediate_size,
+                model_cfg.shared_expert_intermediate_size,
+                model_cfg.vocab_size,
+                model_cfg.linear_num_key_heads,
+                model_cfg.linear_num_value_heads,
+                config.tp_size,
+                16,
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "Qwen4Moe geometry is not TP{}-shardable: {e}",
+                    config.tp_size
+                )
+            })?;
+            if !tp_plan.uniform {
+                warn!(
+                    "uneven TP{} plan: q_heads={:?} kv_local={:?} (kv_full_replicate={}) moe_inter={:?} shared_inter={:?} vocab={:?} gdn_k={:?} gdn_v={:?}",
+                    config.tp_size,
+                    tp_plan.q_heads,
+                    tp_plan.kv_local,
+                    tp_plan.kv_full_replicate,
+                    tp_plan.moe_inter,
+                    tp_plan.shared_inter,
+                    tp_plan.vocab,
+                    tp_plan.gdn_k,
+                    tp_plan.gdn_v
+                );
+            }
+        } else {
+            if !model_cfg.num_attention_heads.is_multiple_of(config.tp_size) {
                 bail!(
-                    "num_key_value_heads ({}) not divisible by tp_size ({})",
-                    model_cfg.num_key_value_heads,
+                    "num_attention_heads ({}) not divisible by tp_size ({})",
+                    model_cfg.num_attention_heads,
                     config.tp_size
                 );
             }
-        } else if !config.tp_size.is_multiple_of(model_cfg.num_key_value_heads) {
-            bail!(
-                "tp_size ({}) not divisible by num_key_value_heads ({})",
-                config.tp_size,
-                model_cfg.num_key_value_heads
-            );
-        }
-        if model_cfg.num_gdn_layers() > 0
-            && (!model_cfg
-                .linear_num_key_heads
-                .is_multiple_of(config.tp_size)
-                || !model_cfg
-                    .linear_num_value_heads
-                    .is_multiple_of(config.tp_size))
-        {
-            bail!(
-                "GDN heads (k={}, v={}) not divisible by tp_size ({})",
-                model_cfg.linear_num_key_heads,
-                model_cfg.linear_num_value_heads,
-                config.tp_size
-            );
-        }
-        if model_cfg.num_experts == 0 && !model_cfg.intermediate_size.is_multiple_of(config.tp_size)
-        {
-            bail!(
-                "intermediate_size ({}) not divisible by tp_size ({})",
-                model_cfg.intermediate_size,
-                config.tp_size
-            );
+            if model_cfg.num_key_value_heads >= config.tp_size {
+                if !model_cfg.num_key_value_heads.is_multiple_of(config.tp_size) {
+                    bail!(
+                        "num_key_value_heads ({}) not divisible by tp_size ({})",
+                        model_cfg.num_key_value_heads,
+                        config.tp_size
+                    );
+                }
+            } else if !config.tp_size.is_multiple_of(model_cfg.num_key_value_heads) {
+                bail!(
+                    "tp_size ({}) not divisible by num_key_value_heads ({})",
+                    config.tp_size,
+                    model_cfg.num_key_value_heads
+                );
+            }
+            if model_cfg.num_gdn_layers() > 0
+                && (!model_cfg
+                    .linear_num_key_heads
+                    .is_multiple_of(config.tp_size)
+                    || !model_cfg
+                        .linear_num_value_heads
+                        .is_multiple_of(config.tp_size))
+            {
+                bail!(
+                    "GDN heads (k={}, v={}) not divisible by tp_size ({})",
+                    model_cfg.linear_num_key_heads,
+                    model_cfg.linear_num_value_heads,
+                    config.tp_size
+                );
+            }
+            if model_cfg.num_experts == 0
+                && !model_cfg.intermediate_size.is_multiple_of(config.tp_size)
+            {
+                bail!(
+                    "intermediate_size ({}) not divisible by tp_size ({})",
+                    model_cfg.intermediate_size,
+                    config.tp_size
+                );
+            }
         }
 
         // 4. Deterministic capability-family kernel selection

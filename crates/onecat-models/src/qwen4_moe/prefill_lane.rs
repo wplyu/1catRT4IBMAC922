@@ -145,6 +145,8 @@ impl Qwen4PrefillLaneRunner {
                 shared.dcp_size,
                 alloc_tokens,
                 shared.local_q_heads,
+                shared.max_q_heads,
+                shared.local_kv_heads,
                 shared.head_dim,
                 stream,
             )?)

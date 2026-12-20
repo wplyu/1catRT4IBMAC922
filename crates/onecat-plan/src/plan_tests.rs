@@ -663,7 +663,7 @@ fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
     let v = resolve(&hw).unwrap().vram;
     assert!(v.num_kv_blocks < original.num_kv_blocks);
     assert_eq!(v.kv_capacity_tokens, (v.num_kv_blocks - 1) * cfg.block_size);
-    let adjusted = v.for_loaded_rank(v.estimated_weights_bytes + GIB, 30 * GIB, cfg.block_size);
+    let adjusted = v.for_loaded_rank(v.estimated_weights_bytes + GIB, 0, 30 * GIB, cfg.block_size);
     let raw = 28 * GIB
         - v.estimated_weights_bytes
         - GIB
@@ -676,7 +676,7 @@ fn live_memory_limits_only_selected_ranks_and_loaded_arena_is_charged_once() {
         adjusted.kv_capacity_tokens,
         (blocks as usize - 1) * cfg.block_size
     );
-    let tight = v.for_loaded_rank(v.estimated_weights_bytes, 0, cfg.block_size);
+    let tight = v.for_loaded_rank(v.estimated_weights_bytes, 0, 0, cfg.block_size);
     assert!(VramBudget::require_blocks(tight.num_kv_blocks, 16).is_err());
     hw[1].free_vram_bytes = 0;
     assert!(resolve(&hw).is_err());

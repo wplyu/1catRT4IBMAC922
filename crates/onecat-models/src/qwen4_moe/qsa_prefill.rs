@@ -282,13 +282,41 @@ impl Qwen4ExecView<'_> {
         let idx_lt = (num_tokens as usize).div_ceil(tp);
         let local_topk_elems = idx_lt * topk_stride;
         let local_topk_bytes = local_topk_elems * 4;
-        let can_tp_shard_idx = (sh.tp_size == 2 || sh.tp_size == 4)
+        // `idx_lt = ceil(n / tp)`, so when `tp` does not divide `num_tokens` (TP3) the last
+        // rank owns fewer rows and the uniform-count all_gather writes `tp * idx_lt` rows —
+        // 1..tp-1 rows wider than `d_topk_pages`. Gather into the (already consumed) workspace
+        // and copy only each rank's valid rows.
+        let uneven_rows = (num_tokens as usize) != idx_lt * tp;
+        let pad_bytes = tp * idx_lt * topk_stride * 4;
+        let can_tp_shard_idx = sh.tp_size >= 2
             && comm.is_some()
             && num_tokens >= 256
-            && tp * idx_lt <= self.max_step_tokens
+            && idx_lt <= self.max_step_tokens
             && local_topk_bytes <= 16 * 1024 * 1024
-            && local_topk_bytes <= sc.d_hc_gate_logits.len();
+            && local_topk_bytes <= sc.d_hc_gate_logits.len()
+            && (!uneven_rows || pad_bytes + 4096 <= ws_bytes);
 
+        {
+            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    target: "onecat_models::qwen4_moe::qsa_prefill",
+                    tp,
+                    num_tokens,
+                    idx_lt,
+                    local_topk_bytes,
+                    hc_logits = sc.d_hc_gate_logits.len(),
+                    ws_bytes,
+                    pad_bytes,
+                    uneven_rows,
+                    can_tp_shard_idx,
+                    score_bytes,
+                    max_step_tokens = self.max_step_tokens,
+                    comm = comm.is_some(),
+                    "QSA indexer TP-shard gate"
+                );
+            }
+        }
         if can_tp_shard_idx {
             // TP2/TP4 Row-Sharded QSA Indexer Prefill: `d_idx_q` & `k_idx_caches`
             // are replicated across TP ranks, so each rank scores only 1/TP of rows
@@ -339,14 +367,45 @@ impl Qwen4ExecView<'_> {
                 )?;
                 local_off += sub_t;
             }
-            ops_comm::all_gather(
-                require_comm(comm, "TP4 QSA indexer")?,
-                local_topk_base.as_const(),
-                DeviceMutPtr::from_buf(&sc.d_topk_pages),
-                local_topk_elems,
-                OnecatDtype::ONECAT_DTYPE_INT32,
-                stream,
-            )?;
+            if !uneven_rows {
+                ops_comm::all_gather(
+                    require_comm(comm, "TP QSA indexer")?,
+                    local_topk_base.as_const(),
+                    DeviceMutPtr::from_buf(&sc.d_topk_pages),
+                    local_topk_elems,
+                    OnecatDtype::ONECAT_DTYPE_INT32,
+                    stream,
+                )?;
+            } else {
+                // Rank r owns rows [r*idx_lt, min(n, (r+1)*idx_lt)); pad the gather so every
+                // rank contributes the same count, then compact the valid prefix of each
+                // rank's block into `d_topk_pages`.
+                ops_comm::all_gather(
+                    require_comm(comm, "TP QSA indexer")?,
+                    local_topk_base.as_const(),
+                    ws_ptr,
+                    local_topk_elems,
+                    OnecatDtype::ONECAT_DTYPE_INT32,
+                    stream,
+                )?;
+                let dst_base = DeviceMutPtr::from_buf(&sc.d_topk_pages);
+                let src_base = ws_ptr.as_const();
+                let mut row_off = 0usize;
+                for r in 0..tp {
+                    let rows_r = (num_tokens as usize).saturating_sub(row_off).min(idx_lt);
+                    if rows_r == 0 {
+                        break;
+                    }
+                    let elem_off = r * idx_lt * topk_stride;
+                    onecat_ops::mem::memcpy_d2d_async(
+                        dst_base.elem_add::<i32>(row_off * topk_stride),
+                        src_base.elem_add::<i32>(elem_off),
+                        rows_r * topk_stride * 4,
+                        stream,
+                    )?;
+                    row_off += idx_lt;
+                }
+            }
         } else if score_bytes + 4096 <= ws_bytes {
             if sh.qsa_indexer_heads == 4 && sh.qsa_indexer_dim == 128 {
                 ops_attn::qsa_index_score_gated(sess, scorer_desc, 0, stream)?;

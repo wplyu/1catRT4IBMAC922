@@ -881,7 +881,7 @@ template <int kHeadDim, OnecatKvCodec kCodec>
 OnecatStatus dispatch_dcp_paged_lse(const OnecatDcpPagedLseDesc* d, int dev_id,
                                     cudaStream_t cu_stream) {
   const int32_t dcp_mask = d->dcp_size - 1;
-  const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
+  const int32_t dcp_shift = onecat::dcp_detail::dcp_shift_code(d->dcp_size);
   const int64_t rows_per_sub =
       static_cast<int64_t>(d->num_tokens) * d->local_q_heads;
   const int64_t out_stride =
@@ -1109,7 +1109,7 @@ OnecatStatus onecat_attn_dcp_paged_lse(OnecatSession sess,
   if (desc->num_seqs <= 0 || desc->num_tokens <= 0) {
     return ONECAT_OK;
   }
-  if (desc->dcp_size < 2 || (desc->dcp_size & (desc->dcp_size - 1)) != 0 ||
+  if (desc->dcp_size < 2 ||
       desc->dcp_rank < 0 || desc->dcp_rank >= desc->dcp_size ||
       desc->block_size <= 0 || desc->block_size > 16 ||
       desc->local_q_heads <= 0 || desc->num_kv_heads <= 0 ||

@@ -384,8 +384,18 @@ pub(super) fn init_mtp_state(
 
     // Prepack MTP MoE (FP8 QPN8 / NVFP4 QPN2 + router/shared_up) and HC/Attention decode weights
     // matching target layers so Draft & Sync steps use flagship SM70 decode & 1-hop TP4 HC kernels!
-    let moe_inter_local = (model_cfg.moe_intermediate_size / tp_size).max(1) as i32;
-    let shared_inter_local = (model_cfg.shared_expert_intermediate_size / tp_size).max(1) as i32;
+    // Packer splits MoE/shared intermediates unevenly, 32-aligned (e.g. TP3 512 ->
+    // [192,160,160]); a uniform 512/tp or a 16-granule split would mis-size the MTP MoE and
+    // make the draft disagree with the target layers that share `shared.moe_inter_local`.
+    let moe_inter_local =
+        crate::qwen4_moe::tp3_geom::moe_inter_rank(model_cfg.moe_intermediate_size, tp_size, rank)
+            .max(1) as i32;
+    let shared_inter_local = crate::qwen4_moe::tp3_geom::moe_inter_rank(
+        model_cfg.shared_expert_intermediate_size,
+        tp_size,
+        rank,
+    )
+    .max(1) as i32;
     let num_experts = model_cfg.num_experts.max(1) as i32;
     let top_k = model_cfg.num_experts_per_tok.max(1) as i32;
     let hc_lowrank = final_hc

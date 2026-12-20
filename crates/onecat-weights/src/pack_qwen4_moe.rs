@@ -14,7 +14,7 @@ use crate::pack_qwen4::pack_qwen4_moe_3d::{
     prepare_per_expert_dense,
 };
 pub(crate) use crate::pack_qwen4::pack_qwen4_moe_write::write_moe_payload_for_rank;
-use crate::pack_qwen4_aux::{append_col_split_tp, row_slice_bytes};
+use crate::pack_qwen4_aux::{append_col_split_tp_w, row_slice_bytes};
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::bytes_to_f32_raw;
 
@@ -70,19 +70,20 @@ pub(crate) fn detect_moe_source_fmt(
     Qwen4MoeSourceFmt::DenseMlpOnly
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Fp8MoeDims {
     pub(crate) num_experts: usize,
     pub(crate) tp: usize,
     pub(crate) hidden_size: usize,
     pub(crate) moe_inter: usize,
-    pub(crate) inter_local: usize,
-    pub(crate) nb_local: usize,
+    /// Per-rank intermediate widths (uniform for TP1/2/4, uneven for TP3: 176/160/160).
+    pub(crate) inter_locals: Vec<usize>,
+    pub(crate) nb_locals: Vec<usize>,
     pub(crate) kb_h: usize,
     pub(crate) nb_h: usize,
-    pub(crate) kb_local: usize,
-    pub(crate) w13_nbytes: u64,
-    pub(crate) w2_nbytes: u64,
+    pub(crate) kb_locals: Vec<usize>,
+    pub(crate) w13_nbytes: Vec<u64>,
+    pub(crate) w2_nbytes: Vec<u64>,
 }
 
 pub(crate) struct Fp8MoeChunk {
@@ -92,17 +93,18 @@ pub(crate) struct Fp8MoeChunk {
     pub(crate) w2_s: Vec<Vec<u8>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Nvfp4MoeDims {
     pub(crate) num_experts: usize,
     pub(crate) tp: usize,
     pub(crate) hidden_size: usize,
     pub(crate) moe_inter: usize,
-    pub(crate) inter_local: usize,
-    pub(crate) w13_c_nbytes: u64,
-    pub(crate) w13_s_nbytes: u64,
-    pub(crate) w2_c_nbytes: u64,
-    pub(crate) w2_s_nbytes: u64,
+    /// Per-rank intermediate widths (uniform for TP1/2/4, uneven for TP3: 176/160/160).
+    pub(crate) inter_locals: Vec<usize>,
+    pub(crate) w13_c_nbytes: Vec<u64>,
+    pub(crate) w13_s_nbytes: Vec<u64>,
+    pub(crate) w2_c_nbytes: Vec<u64>,
+    pub(crate) w2_s_nbytes: Vec<u64>,
 }
 
 pub(crate) struct Nvfp4MoeChunk {
@@ -117,7 +119,7 @@ pub(crate) struct Nvfp4MoeChunk {
 pub(crate) struct DenseMoeData {
     pub(crate) num_experts: usize,
     pub(crate) hidden_size: usize,
-    pub(crate) inter_local: usize,
+    pub(crate) inter_locals: Vec<usize>,
     pub(crate) w13_per_rank: Vec<Vec<u8>>,
     pub(crate) w2_per_rank: Vec<Vec<u8>>,
 }
@@ -140,7 +142,7 @@ pub(crate) enum PreparedMoePayload {
     },
     DenseMlp {
         canon_prefix: String,
-        inter_local: usize,
+        inter_locals: Vec<usize>,
         hidden_size: usize,
         gate_up_per_rank: Vec<Vec<u8>>,
         down_per_rank: Vec<Vec<u8>>,
@@ -193,17 +195,19 @@ fn prepare_fp8_chunk(
 ) -> Result<Fp8MoeChunk> {
     let count = e_end - e_start;
     let mut w13_w: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * 2 * d.inter_local * d.hidden_size))
+        .map(|r| Vec::with_capacity(count * 2 * d.inter_locals[r] * d.hidden_size))
         .collect();
     let mut w13_s: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * 2 * d.nb_local * d.kb_h * 4))
+        .map(|r| Vec::with_capacity(count * 2 * d.nb_locals[r] * d.kb_h * 4))
         .collect();
     let mut w2_w: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * d.hidden_size * d.inter_local))
+        .map(|r| Vec::with_capacity(count * d.hidden_size * d.inter_locals[r]))
         .collect();
     let mut w2_s: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * d.nb_h * d.kb_local * 4))
+        .map(|r| Vec::with_capacity(count * d.nb_h * d.kb_locals[r] * 4))
         .collect();
+    let inter_off = crate::tp3_shard::shard_offsets(&d.inter_locals);
+    let nb_off = crate::tp3_shard::shard_offsets(&d.nb_locals);
 
     for e in e_start..e_end {
         let gwk = format!("{base}.{e}.gate_proj.weight");
@@ -230,28 +234,48 @@ fn prepare_fp8_chunk(
         let us_f32 = bytes_to_f32_raw(usm.dtype, &store.read_tensor(&usk)?)?;
         let (g_eb, u_eb) = (gwm.dtype.elem_bytes(), uwm.dtype.elem_bytes());
         for r in 0..d.tp {
-            let (r_inter, r_nb) = (r * d.inter_local, r * d.nb_local);
+            let (r_inter, r_nb) = (inter_off[r], nb_off[r]);
             w13_w[r].extend_from_slice(row_slice_bytes(
                 &gw_raw,
                 &gwm.shape,
                 g_eb,
                 r_inter,
-                d.inter_local,
+                d.inter_locals[r],
             )?);
             w13_w[r].extend_from_slice(row_slice_bytes(
                 &uw_raw,
                 &uwm.shape,
                 u_eb,
                 r_inter,
-                d.inter_local,
+                d.inter_locals[r],
             )?);
-            w13_s[r].extend_from_slice(row_slice_bytes(&gs_f32, &gsm.shape, 4, r_nb, d.nb_local)?);
-            w13_s[r].extend_from_slice(row_slice_bytes(&us_f32, &usm.shape, 4, r_nb, d.nb_local)?);
+            w13_s[r].extend_from_slice(row_slice_bytes(
+                &gs_f32,
+                &gsm.shape,
+                4,
+                r_nb,
+                d.nb_locals[r],
+            )?);
+            w13_s[r].extend_from_slice(row_slice_bytes(
+                &us_f32,
+                &usm.shape,
+                4,
+                r_nb,
+                d.nb_locals[r],
+            )?);
         }
         let dw_raw = store.read_tensor(&dwk)?;
-        append_col_split_tp(&dw_raw, d.hidden_size, d.moe_inter, 1, &mut w2_w)?;
+        append_col_split_tp_w(
+            &dw_raw,
+            d.hidden_size,
+            d.moe_inter,
+            1,
+            &mut w2_w,
+            &d.inter_locals,
+        )?;
         let ds_f32 = bytes_to_f32_raw(dsm.dtype, &store.read_tensor(&dsk)?)?;
-        append_col_split_tp(&ds_f32, d.nb_h, d.kb_local * d.tp, 4, &mut w2_s)?;
+        let kb_total: usize = d.kb_locals.iter().sum();
+        append_col_split_tp_w(&ds_f32, d.nb_h, kb_total, 4, &mut w2_s, &d.kb_locals)?;
     }
 
     Ok(Fp8MoeChunk {
@@ -273,22 +297,23 @@ fn prepare_nvfp4_chunk(
     let count = e_end - e_start;
     let h_half = d.hidden_size / 2;
     let h_grp = d.hidden_size / 16;
-    let i_half = d.inter_local / 2;
-    let i_grp = d.inter_local / 16;
+    let i_halves: Vec<usize> = d.inter_locals.iter().map(|v| v / 2).collect();
+    let i_grps: Vec<usize> = d.inter_locals.iter().map(|v| v / 16).collect();
 
     let mut w13_c: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * 2 * d.inter_local * h_half))
+        .map(|r| Vec::with_capacity(count * 2 * d.inter_locals[r] * h_half))
         .collect();
     let mut w13_s: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * 2 * d.inter_local * h_grp))
+        .map(|r| Vec::with_capacity(count * 2 * d.inter_locals[r] * h_grp))
         .collect();
     let mut w13_g = Vec::with_capacity(count);
     let mut w2_c: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * d.hidden_size * i_half))
+        .map(|r| Vec::with_capacity(count * d.hidden_size * i_halves[r]))
         .collect();
     let mut w2_s: Vec<Vec<u8>> = (0..d.tp)
-        .map(|_| Vec::with_capacity(count * d.hidden_size * i_grp))
+        .map(|r| Vec::with_capacity(count * d.hidden_size * i_grps[r]))
         .collect();
+    let inter_off = crate::tp3_shard::shard_offsets(&d.inter_locals);
     let mut w2_g = Vec::with_capacity(count);
 
     let code_suf = if is_ct { "weight_packed" } else { "weight" };
@@ -333,41 +358,20 @@ fn prepare_nvfp4_chunk(
         w13_g.push(common);
 
         for r in 0..d.tp {
-            let r_inter = r * d.inter_local;
-            w13_c[r].extend_from_slice(row_slice_bytes(
-                &gc_raw,
-                &gcm.shape,
-                1,
-                r_inter,
-                d.inter_local,
-            )?);
-            w13_c[r].extend_from_slice(row_slice_bytes(
-                &uc_raw,
-                &ucm.shape,
-                1,
-                r_inter,
-                d.inter_local,
-            )?);
-            w13_s[r].extend_from_slice(row_slice_bytes(
-                &gs_raw,
-                &gsm.shape,
-                1,
-                r_inter,
-                d.inter_local,
-            )?);
-            w13_s[r].extend_from_slice(row_slice_bytes(
-                &us_raw,
-                &usm.shape,
-                1,
-                r_inter,
-                d.inter_local,
-            )?);
+            let r_inter = inter_off[r];
+            let w = d.inter_locals[r];
+            w13_c[r].extend_from_slice(row_slice_bytes(&gc_raw, &gcm.shape, 1, r_inter, w)?);
+            w13_c[r].extend_from_slice(row_slice_bytes(&uc_raw, &ucm.shape, 1, r_inter, w)?);
+            w13_s[r].extend_from_slice(row_slice_bytes(&gs_raw, &gsm.shape, 1, r_inter, w)?);
+            w13_s[r].extend_from_slice(row_slice_bytes(&us_raw, &usm.shape, 1, r_inter, w)?);
         }
 
         let dc_raw = store.read_tensor(&dck)?;
         let ds_raw = store.read_tensor(&dsk)?;
-        append_col_split_tp(&dc_raw, d.hidden_size, d.moe_inter / 2, 1, &mut w2_c)?;
-        append_col_split_tp(&ds_raw, d.hidden_size, d.moe_inter / 16, 1, &mut w2_s)?;
+        let half_total: usize = i_halves.iter().sum();
+        let grp_total: usize = i_grps.iter().sum();
+        append_col_split_tp_w(&dc_raw, d.hidden_size, half_total, 1, &mut w2_c, &i_halves)?;
+        append_col_split_tp_w(&ds_raw, d.hidden_size, grp_total, 1, &mut w2_s, &i_grps)?;
         w2_g.push(read_nvfp4_eff_scale(store, &dp, is_ct)?);
     }
 
@@ -395,7 +399,11 @@ pub(crate) fn prepare_moe_or_dense_mlp(
 ) -> Result<PreparedMoePayload> {
     let fmt = detect_moe_source_fmt(store, src_mlp_prefix);
     let base = format!("{src_mlp_prefix}.experts");
-    let inter_local = moe_inter / tp;
+    // Uneven-TP aware intermediate widths (TP3: 192/160/160 for moe_inter=512, 32-aligned so
+    // the NVFP4 QPN2/VEC4 prepack + tensor-core prefill kernels are eligible — see
+    // `tp3_shard::MOE_INTER_ALIGN`).
+    let inter_locals = crate::tp3_shard::moe_inter_split(moe_inter, tp, 16)
+        .unwrap_or_else(|_| vec![moe_inter / tp; tp]);
 
     match fmt {
         Qwen4MoeSourceFmt::PerExpertFp8 => {
@@ -404,9 +412,11 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 .ok_or_else(|| anyhow::anyhow!("missing '{base}.0.gate_proj.weight_scale_inv'"))?;
             let block_n = moe_inter / gs0.shape[0].max(1);
             let block_k = hidden_size / gs0.shape[1].max(1);
-            if !inter_local.is_multiple_of(block_n) || !hidden_size.is_multiple_of(block_k) {
+            if inter_locals.iter().any(|v| !v.is_multiple_of(block_n))
+                || !hidden_size.is_multiple_of(block_k)
+            {
                 bail!(
-                    "FP8 MoE dims ({inter_local}, {hidden_size}) not divisible by block ({block_n}, {block_k})"
+                    "FP8 MoE dims ({inter_locals:?}, {hidden_size}) not divisible by block ({block_n}, {block_k})"
                 );
             }
             let dims = Fp8MoeDims {
@@ -414,13 +424,19 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 tp,
                 hidden_size,
                 moe_inter,
-                inter_local,
-                nb_local: inter_local / block_n,
+                inter_locals: inter_locals.clone(),
+                nb_locals: inter_locals.iter().map(|v| v / block_n).collect(),
                 kb_h: hidden_size / block_k,
                 nb_h: hidden_size / block_n,
-                kb_local: inter_local / block_k,
-                w13_nbytes: (num_experts * 2 * inter_local * hidden_size) as u64,
-                w2_nbytes: (num_experts * hidden_size * inter_local) as u64,
+                kb_locals: inter_locals.iter().map(|v| v / block_k).collect(),
+                w13_nbytes: inter_locals
+                    .iter()
+                    .map(|v| (num_experts * 2 * v * hidden_size) as u64)
+                    .collect(),
+                w2_nbytes: inter_locals
+                    .iter()
+                    .map(|v| (num_experts * hidden_size * v) as u64)
+                    .collect(),
             };
             let n_chunks = expert_threads.min(num_experts.max(1));
             let chunk_size = num_experts.div_ceil(n_chunks);
@@ -430,8 +446,9 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 let mut start = 0usize;
                 while start < num_experts {
                     let end = (start + chunk_size).min(num_experts);
+                    let dims_r = dims.clone();
                     handles
-                        .push(s.spawn(move || prepare_fp8_chunk(store, base_r, start, end, dims)));
+                        .push(s.spawn(move || prepare_fp8_chunk(store, base_r, start, end, dims_r)));
                     start = end;
                 }
                 let mut out = Vec::with_capacity(handles.len());
@@ -450,9 +467,9 @@ pub(crate) fn prepare_moe_or_dense_mlp(
             })
         }
         Qwen4MoeSourceFmt::PerExpertNvfp4Ct | Qwen4MoeSourceFmt::PerExpertNvfp4Modelopt => {
-            if !hidden_size.is_multiple_of(16) || !inter_local.is_multiple_of(16) {
+            if !hidden_size.is_multiple_of(16) || inter_locals.iter().any(|v| !v.is_multiple_of(16)) {
                 bail!(
-                    "NVFP4 MoE requires hidden_size ({hidden_size}) and inter_local ({inter_local}) divisible by 16"
+                    "NVFP4 MoE requires hidden_size ({hidden_size}) and inter_locals ({inter_locals:?}) divisible by 16"
                 );
             }
             let is_ct = fmt == Qwen4MoeSourceFmt::PerExpertNvfp4Ct;
@@ -461,11 +478,23 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 tp,
                 hidden_size,
                 moe_inter,
-                inter_local,
-                w13_c_nbytes: (num_experts * 2 * inter_local * (hidden_size / 2)) as u64,
-                w13_s_nbytes: (num_experts * 2 * inter_local * (hidden_size / 16)) as u64,
-                w2_c_nbytes: (num_experts * hidden_size * (inter_local / 2)) as u64,
-                w2_s_nbytes: (num_experts * hidden_size * (inter_local / 16)) as u64,
+                inter_locals: inter_locals.clone(),
+                w13_c_nbytes: inter_locals
+                    .iter()
+                    .map(|v| (num_experts * 2 * v * (hidden_size / 2)) as u64)
+                    .collect(),
+                w13_s_nbytes: inter_locals
+                    .iter()
+                    .map(|v| (num_experts * 2 * v * (hidden_size / 16)) as u64)
+                    .collect(),
+                w2_c_nbytes: inter_locals
+                    .iter()
+                    .map(|v| (num_experts * hidden_size * (v / 2)) as u64)
+                    .collect(),
+                w2_s_nbytes: inter_locals
+                    .iter()
+                    .map(|v| (num_experts * hidden_size * (v / 16)) as u64)
+                    .collect(),
             };
             let n_chunks = expert_threads.min(num_experts.max(1));
             let chunk_size = num_experts.div_ceil(n_chunks);
@@ -475,8 +504,9 @@ pub(crate) fn prepare_moe_or_dense_mlp(
                 let mut start = 0usize;
                 while start < num_experts {
                     let end = (start + chunk_size).min(num_experts);
+                    let dims_r = dims.clone();
                     handles.push(s.spawn(move || {
-                        prepare_nvfp4_chunk(store, base_r, start, end, dims, is_ct)
+                        prepare_nvfp4_chunk(store, base_r, start, end, dims_r, is_ct)
                     }));
                     start = end;
                 }

@@ -3,7 +3,7 @@
 
 use anyhow::Result;
 use onecat_sys::ffi::{
-    OnecatDcpLseCombineDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
+    OnecatDcpCopyHeadsDesc, OnecatDcpLseCombineDesc, OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc,
     OnecatKvClipNormWriteDesc, OnecatKvCodec, OnecatPagedAttnDesc, OnecatQkNormMropeKvDesc,
     OnecatQkNormRopeKvDesc, OnecatQrClipScaleDesc, OnecatQsaDenseDecodeDesc,
     OnecatQsaFusedPrepDesc, OnecatQsaPreIndexDesc, OnecatQsaScorerDesc, OnecatQsaSparseAttnDesc,
@@ -358,6 +358,15 @@ pub fn attn_dcp_paged_lse(
 #[inline]
 pub fn attn_dcp_lse_combine(desc: &OnecatDcpLseCombineDesc, stream: OnecatStream) -> Result<()> {
     check(unsafe { ffi::onecat_attn_dcp_lse_combine(desc, stream) })?;
+    Ok(())
+}
+
+/// Q-head pad/unpad for uneven TP (e.g. TP3 `[6,6,4]`): copies `src` rows into `dst`
+/// following `slot_map` (`< 0` zero-fills), used before the uniform DCP all-gather and
+/// after the exact LSE combine.
+#[inline]
+pub fn attn_dcp_copy_heads(desc: &OnecatDcpCopyHeadsDesc, stream: OnecatStream) -> Result<()> {
+    check(unsafe { ffi::onecat_attn_dcp_copy_heads(desc, stream) })?;
     Ok(())
 }
 

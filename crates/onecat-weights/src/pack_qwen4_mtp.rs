@@ -325,29 +325,60 @@ pub(crate) fn emit_mtp_sharded(
             .store
             .meta(&qk)
             .ok_or_else(|| anyhow::anyhow!("missing MTP '{qk}'"))?;
-        let local_qh = src.num_q_heads / tp;
+        // Per-rank q widths (TP3: 6/6/4 for num_q_heads=16, kv=2).
+        let qh_locals = crate::tp3_shard::q_head_split(src.num_q_heads, src.num_kv_heads, tp)?;
+        let qh_offs = crate::tp3_shard::shard_offsets(&qh_locals);
+        let q_cols_widths: Vec<usize> = qh_locals.iter().map(|h| h * src.head_dim).collect();
+        // TP3 GQA fix: same per-rank q-head order as the main layers (o_proj columns too).
+        let kv_full_rep = !tp.is_multiple_of(src.num_kv_heads.max(1));
+        let q_head_orders = crate::tp3_shard::q_head_orders_for(
+            src.num_q_heads,
+            src.num_kv_heads,
+            tp,
+            &qh_locals,
+            if kv_full_rep { src.num_kv_heads.max(1) } else { 1 },
+            kv_full_rep,
+        );
+        let q_head_permuted = q_head_orders.iter().enumerate().any(|(r, hs)| {
+            hs.len() != qh_locals[r]
+                || hs.iter().enumerate().any(|(j, &h)| h != qh_offs[r] + j)
+        });
         if qm.shape[0] == 2 * src.num_q_heads * src.head_dim {
-            let chunk_rows = local_qh * 2 * src.head_dim;
             let (q_dtype, raw) = read_tensor_fp16_if_fp8(&src.store, &qk)?;
             let eb = q_dtype.elem_bytes();
             let mut q_per_rank = Vec::with_capacity(tp);
             let mut g_per_rank = Vec::with_capacity(tp);
             for r in 0..tp {
-                let sl = row_slice_bytes(&raw, &qm.shape, eb, r * chunk_rows, chunk_rows)?;
-                let fp16 = bytes_to_fp16_raw(q_dtype, sl)?;
+                let local_qh = qh_locals[r];
+                let blocks: Vec<(usize, usize)> = q_head_orders[r]
+                    .iter()
+                    .map(|&h| (h * 2 * src.head_dim, 2 * src.head_dim))
+                    .collect();
+                let gathered = crate::pack_qwen4::pack_qwen4_linear::row_blocks_gather_bytes(
+                    &raw,
+                    qm.shape[0] as usize,
+                    qm.shape[1] as usize,
+                    eb,
+                    &blocks,
+                )?;
+                let fp16 = bytes_to_fp16_raw(q_dtype, &gathered)?;
                 let (q_only, q_gate) =
                     deinterleave_q_and_gate(&fp16, local_qh, src.head_dim, src.hidden_size * 2)?;
                 q_per_rank.push(q_only);
                 g_per_rank.push(q_gate);
             }
-            let sh = vec![(local_qh * src.head_dim) as i64, src.hidden_size as i64];
+            let sh = vec![q_cols_widths[0] as i64, src.hidden_size as i64];
+            let sh_per: Vec<Vec<i64>> = q_cols_widths
+                .iter()
+                .map(|w| vec![*w as i64, src.hidden_size as i64])
+                .collect();
             write_ranks_parallel(writers, |r, w| {
                 w.add_tensor(
                     format!("{cp}.self_attn.q_proj.weight"),
                     Some(&q_per_rank[r]),
                     "fp16",
                     "row_major",
-                    sh.clone(),
+                    sh_per[r].clone(),
                     q_per_rank[r].len() as u64,
                     false,
                     1.0,
@@ -358,7 +389,7 @@ pub(crate) fn emit_mtp_sharded(
                     Some(&g_per_rank[r]),
                     "fp16",
                     "row_major",
-                    sh.clone(),
+                    sh_per[r].clone(),
                     g_per_rank[r].len() as u64,
                     false,
                     1.0,
@@ -366,13 +397,26 @@ pub(crate) fn emit_mtp_sharded(
                 )
             })?;
         } else if qm.shape[0] == src.num_q_heads * src.head_dim {
-            emit_sharded_fp16(
-                writers,
-                &src.store,
-                &qk,
-                &format!("{cp}.self_attn.q_proj.weight"),
-                0,
-            )?;
+            if q_head_permuted {
+                crate::pack_qwen4::pack_qwen4_linear::emit_head_gathered_fp16_w(
+                    writers,
+                    &src.store,
+                    &qk,
+                    &format!("{cp}.self_attn.q_proj.weight"),
+                    0,
+                    &q_head_orders,
+                    src.head_dim,
+                )?;
+            } else {
+                crate::pack_qwen4::pack_qwen4_linear::emit_sharded_fp16_w(
+                    writers,
+                    &src.store,
+                    &qk,
+                    &format!("{cp}.self_attn.q_proj.weight"),
+                    0,
+                    Some(&q_cols_widths),
+                )?;
+            }
         } else {
             bail!(
                 "MTP '{qk}' unexpected dim0={} for q_heads={}, head_dim={}",
@@ -398,13 +442,26 @@ pub(crate) fn emit_mtp_sharded(
             src.num_kv_heads,
             src.head_dim,
         )?;
-        emit_sharded_fp16(
-            writers,
-            &src.store,
-            &format!("{lp}.self_attn.o_proj.weight"),
-            &format!("{cp}.self_attn.o_proj.weight"),
-            1,
-        )?;
+        if q_head_permuted {
+            crate::pack_qwen4::pack_qwen4_linear::emit_head_gathered_fp16_w(
+                writers,
+                &src.store,
+                &format!("{lp}.self_attn.o_proj.weight"),
+                &format!("{cp}.self_attn.o_proj.weight"),
+                1,
+                &q_head_orders,
+                src.head_dim,
+            )?;
+        } else {
+            crate::pack_qwen4::pack_qwen4_linear::emit_sharded_fp16_w(
+                writers,
+                &src.store,
+                &format!("{lp}.self_attn.o_proj.weight"),
+                &format!("{cp}.self_attn.o_proj.weight"),
+                1,
+                Some(&q_cols_widths),
+            )?;
+        }
 
         let mlp_payload = prepare_moe_or_dense_mlp(
             &src.store,
@@ -424,30 +481,57 @@ pub(crate) fn emit_mtp_sharded(
         let sh_u = format!("{lp}.mlp.shared_expert.up_proj.weight");
         let sh_d = format!("{lp}.mlp.shared_expert.down_proj.weight");
         if src.store.has(&sh_g) && src.store.has(&sh_u) && src.store.has(&sh_d) {
-            emit_fused_gate_up_fp16(
+            // Shared-expert widths follow the same multiple-of-16 uneven split as moe_inter.
+            let sm = src
+                .store
+                .meta(&sh_g)
+                .ok_or_else(|| anyhow::anyhow!("missing MTP '{sh_g}'"))?;
+            let shared_inter = sm.shape[0];
+            let shared_w = crate::tp3_shard::moe_inter_split(shared_inter, tp, 16)
+                .or_else(|_| crate::tp3_shard::auto_widths(shared_inter, tp, 16))?;
+            let sh_w_opt = if crate::tp3_shard::is_uniform(&shared_w) {
+                None
+            } else {
+                Some(shared_w.clone())
+            };
+            crate::pack_qwen4::pack_qwen4_linear::emit_fused_gate_up_fp16_w(
                 writers,
                 &src.store,
                 &sh_g,
                 &sh_u,
                 &format!("{cp}.mlp.shared_expert.gate_up_proj.weight"),
+                sh_w_opt.as_deref(),
             )?;
-            emit_sharded_fp16(
+            crate::pack_qwen4::pack_qwen4_linear::emit_sharded_fp16_w(
                 writers,
                 &src.store,
                 &sh_d,
                 &format!("{cp}.mlp.shared_expert.down_proj.weight"),
                 1,
+                Some(&shared_w),
             )?;
         }
     }
 
-    for (sub, canon) in [
+    for (sub_name, canon) in [
         ("lm_head.weight", "mtp.lm_head.weight"),
         ("shared_head.head.weight", "mtp.shared_head.head.weight"),
     ] {
-        let sk = mtp_key(&src.prefix, sub);
+        let sk = mtp_key(&src.prefix, sub_name);
         if src.store.has(&sk) {
-            emit_sharded_fp16(writers, &src.store, &sk, canon, 0)?;
+            let m = src
+                .store
+                .meta(&sk)
+                .ok_or_else(|| anyhow::anyhow!("missing MTP '{sk}'"))?;
+            let vocab_w = crate::tp3_shard::vocab_split(m.shape[0], tp)?;
+            crate::pack_qwen4::pack_qwen4_linear::emit_sharded_fp16_w(
+                writers,
+                &src.store,
+                &sk,
+                canon,
+                0,
+                Some(&vocab_w),
+            )?;
         }
     }
     Ok(())

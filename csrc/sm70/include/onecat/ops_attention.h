@@ -746,6 +746,22 @@ typedef struct OnecatDcpLseCombineDesc {
 OnecatStatus onecat_attn_dcp_lse_combine(const OnecatDcpLseCombineDesc* desc,
                                          OnecatStream stream);
 
+// Maps q heads between the rank-local layout ([num_tokens, src_heads, head_dim]) and the
+// DCP-padded layout ([num_tokens, dst_heads, head_dim]) used for uniform all-gathers.
+// `slot_map[j]` = source head index for destination slot `j`, or < 0 to zero-fill it.
+typedef struct OnecatDcpCopyHeadsDesc {
+  const void* src;           // [num_tokens, src_heads, head_dim] FP16
+  void* dst;                 // [num_tokens, dst_heads, head_dim] FP16
+  const int32_t* slot_map;   // [dst_heads] src head index or < 0 (zero-fill)
+  int32_t num_tokens;
+  int32_t dst_heads;
+  int32_t src_heads;
+  int32_t head_dim;
+} OnecatDcpCopyHeadsDesc;
+
+OnecatStatus onecat_attn_dcp_copy_heads(const OnecatDcpCopyHeadsDesc* desc,
+                                        OnecatStream stream);
+
 #ifdef __cplusplus
 }
 #endif

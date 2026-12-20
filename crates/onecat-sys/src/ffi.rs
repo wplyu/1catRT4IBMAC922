@@ -5089,6 +5089,34 @@ impl Default for OnecatDcpPagedLseDesc {
     }
 }
 
+/// Q-head pad/unpad map between the rank-local layout and the DCP-padded layout
+/// (`slot_map[j]` = source head index for destination slot `j`, `< 0` = zero-fill).
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct OnecatDcpCopyHeadsDesc {
+    pub src: *const c_void,
+    pub dst: *mut c_void,
+    pub slot_map: *const i32,
+    pub num_tokens: i32,
+    pub dst_heads: i32,
+    pub src_heads: i32,
+    pub head_dim: i32,
+}
+
+impl Default for OnecatDcpCopyHeadsDesc {
+    fn default() -> Self {
+        Self {
+            src: std::ptr::null(),
+            dst: std::ptr::null_mut(),
+            slot_map: std::ptr::null(),
+            num_tokens: 0,
+            dst_heads: 0,
+            src_heads: 0,
+            head_dim: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct OnecatDcpLseCombineDesc {
@@ -6220,6 +6248,12 @@ unsafe extern "C" {
     pub fn onecat_pinned_ring_sync_all(ring: OnecatPinnedRing) -> OnecatStatus;
     pub fn onecat_pinned_alloc(out_ptr: *mut *mut c_void, bytes: usize) -> OnecatStatus;
     pub fn onecat_pinned_free(ptr: *mut c_void) -> OnecatStatus;
+    pub fn onecat_host_mapped_alloc(
+        bytes: usize,
+        host_out: *mut *mut c_void,
+        dev_out: *mut *mut c_void,
+    ) -> OnecatStatus;
+    pub fn onecat_host_mapped_free(host_ptr: *mut c_void) -> OnecatStatus;
     pub fn onecat_graph_cache_create(
         sess: OnecatSession,
         out_cache: *mut OnecatGraphCache,
@@ -7259,6 +7293,10 @@ unsafe extern "C" {
     ) -> OnecatStatus;
     pub fn onecat_attn_dcp_lse_combine(
         desc: *const OnecatDcpLseCombineDesc,
+        stream: OnecatStream,
+    ) -> OnecatStatus;
+    pub fn onecat_attn_dcp_copy_heads(
+        desc: *const OnecatDcpCopyHeadsDesc,
         stream: OnecatStream,
     ) -> OnecatStatus;
 

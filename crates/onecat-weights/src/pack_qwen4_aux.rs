@@ -141,8 +141,28 @@ pub(crate) fn append_col_split_tp(
     if !cols.is_multiple_of(tp) {
         bail!("cols {cols} not divisible by tp={tp}");
     }
+    let w = cols / tp;
+    append_col_split_tp_w(raw, outer, cols, elem_bytes, dst, &[w; 8][..tp])
+}
+
+/// Uneven-TP aware column split: `widths[r]` is rank `r`'s column count (sums to `cols`).
+/// Surplus columns land on the lowest ranks, matching `tp3_shard::uneven_split`.
+pub(crate) fn append_col_split_tp_w(
+    raw: &[u8],
+    outer: usize,
+    cols: usize,
+    elem_bytes: usize,
+    dst: &mut [Vec<u8>],
+    widths: &[usize],
+) -> Result<()> {
+    let tp = dst.len();
+    if widths.len() != tp {
+        bail!("widths len {} != tp {tp}", widths.len());
+    }
+    if widths.iter().sum::<usize>() != cols {
+        bail!("widths {widths:?} do not sum to cols {cols}");
+    }
     let full_row = cols * elem_bytes;
-    let sub_row = (cols / tp) * elem_bytes;
     if raw.len() != outer * full_row {
         bail!(
             "raw byte len {} != expected {} (outer={outer}, cols={cols}, eb={elem_bytes})",
@@ -150,11 +170,18 @@ pub(crate) fn append_col_split_tp(
             outer * full_row
         );
     }
+    let mut offs = Vec::with_capacity(tp);
+    let mut acc = 0usize;
+    for &w in widths {
+        offs.push(acc);
+        acc += w;
+    }
     for row in 0..outer {
         let base = row * full_row;
         for (r, out) in dst.iter_mut().enumerate() {
-            let s = base + r * sub_row;
-            out.extend_from_slice(&raw[s..s + sub_row]);
+            let s = base + offs[r] * elem_bytes;
+            let n = widths[r] * elem_bytes;
+            out.extend_from_slice(&raw[s..s + n]);
         }
     }
     Ok(())
@@ -171,11 +198,22 @@ pub(crate) fn split_cols_tp(
     if !cols.is_multiple_of(tp) {
         bail!("cols {cols} not divisible by tp={tp}");
     }
-    let sub_row = (cols / tp) * elem_bytes;
-    let mut shards: Vec<Vec<u8>> = (0..tp)
-        .map(|_| Vec::with_capacity(rows * sub_row))
+    split_cols_tp_w(raw, rows, cols, elem_bytes, &[cols / tp; 8][..tp])
+}
+
+/// Uneven-TP aware column shard allocation.
+pub(crate) fn split_cols_tp_w(
+    raw: &[u8],
+    rows: usize,
+    cols: usize,
+    elem_bytes: usize,
+    widths: &[usize],
+) -> Result<Vec<Vec<u8>>> {
+    let mut shards: Vec<Vec<u8>> = widths
+        .iter()
+        .map(|&w| Vec::with_capacity(rows * w * elem_bytes))
         .collect();
-    append_col_split_tp(raw, rows, cols, elem_bytes, &mut shards)?;
+    append_col_split_tp_w(raw, rows, cols, elem_bytes, &mut shards, widths)?;
     Ok(shards)
 }
 

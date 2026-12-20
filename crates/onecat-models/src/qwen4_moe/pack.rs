@@ -45,6 +45,19 @@ fn pack_router_and_shared_up_fp16(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `ONECAT_HC_M8=0|false|off` skips the load-time HC m8 prepack (~650 MB real VRAM) and drops
+/// the 512 MiB budget allowance with it, so more MoE layers can stay resident. Decode then
+/// falls back to the unpacked HC path: `hc_m8_packed_eligible` requires the packed buffers.
+pub(super) fn hc_m8_pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("ONECAT_HC_M8").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
 pub(super) fn prepack_moe_qpn8(
     sess: &Session,
     layers: &mut [Qwen4Layer],
@@ -412,6 +425,9 @@ pub(super) fn pack_hc_and_attn_weights(
     // decode weights for non-HC models (Qwen3.5/3.6-MoE).
 
     let pack_hc_m8 = |hc: &mut HcWeights| -> Result<()> {
+        if !hc_m8_pack_enabled() {
+            return Ok(());
+        }
         if hidden_size == 2048
             && hc_count == 4
             && hc_lowrank == 256
