@@ -153,10 +153,13 @@ impl PagedKvArena {
         dcp_rank: usize,
         stream: OnecatStream,
     ) -> Result<Self> {
-        if dcp_size == 0 || !dcp_size.is_power_of_two() || dcp_rank >= dcp_size {
+        // Whole-block sharding (`vb % dcp_size == dcp_rank`, id -> `vb / dcp_size`) works for
+        // any dcp_size >= 1; the SM70 kernels resolve non-power-of-two sizes through the exact
+        // modulo/division map (`dcp_shift_code` returns the sentinel -1).
+        if dcp_size == 0 || dcp_rank >= dcp_size {
             bail!(
                 "PagedKvArena::alloc_dcp: invalid dcp_size={dcp_size} dcp_rank={dcp_rank} \
-                 (dcp_size must be power-of-2 >= 1 and dcp_rank < dcp_size)"
+                 (dcp_size >= 1 and dcp_rank < dcp_size)"
             );
         }
         onecat_plan::VramBudget::require_blocks(total_blocks, 2)?;

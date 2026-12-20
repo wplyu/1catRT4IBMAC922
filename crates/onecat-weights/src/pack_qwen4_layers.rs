@@ -39,7 +39,22 @@ fn prepare_qwen4_layer(
     let lp = format!("{}.layers.{i}", spec.prefix);
     let q_total = spec.lin_k_heads * spec.lin_k_dim;
     let v_total = spec.lin_v_heads * spec.lin_v_dim;
-    let (k_local, v_local) = (q_total / tp, v_total / tp);
+    let plan = &spec.tp_plan;
+    // Per-rank widths (TP3: GDN k heads 6/5/5, v heads 12/10/10, q heads 6/6/4).
+    let k_locals: Vec<usize> = (0..tp).map(|r| plan.gdn_k_at(r) * spec.lin_k_dim).collect();
+    let v_locals: Vec<usize> = (0..tp).map(|r| plan.gdn_v_at(r) * spec.lin_v_dim).collect();
+    let k_offs = crate::tp3_shard::shard_offsets(&k_locals);
+    let v_offs = crate::tp3_shard::shard_offsets(&v_locals);
+    let qh_locals: Vec<usize> = (0..tp).map(|r| plan.q(r)).collect();
+    let qh_offs = crate::tp3_shard::shard_offsets(&qh_locals);
+    let q_cols_widths: Vec<usize> = qh_locals.iter().map(|h| h * spec.head_dim).collect();
+    // TP3 GQA fix: per-rank global q-head order (kv-group-major) + o_proj column order.
+    let q_head_orders = plan.q_head_orders();
+    let q_head_permuted = q_head_orders.iter().enumerate().any(|(r, hs)| {
+        hs.len() != qh_locals[r] || hs.iter().enumerate().any(|(j, &h)| h != qh_offs[r] + j)
+    });
+    let kv_widths: Vec<usize> = v_locals.clone();
+    let shared_widths: Vec<usize> = (0..tp).map(|r| plan.shared(r)).collect();
 
     let mut attn_tensors = Vec::with_capacity(12);
     if matches!(spec.layer_types[i].as_str(), "linear_attention" | "gdn") {
@@ -54,13 +69,14 @@ fn prepare_qwen4_layer(
             let (c_raw, s_raw) = (store.read_tensor(&ck)?, store.read_tensor(&sk)?);
             let (mut c_ranks, mut s_ranks) = (Vec::with_capacity(tp), Vec::with_capacity(tp));
             for r in 0..tp {
-                let qc = row_slice_bytes(&c_raw, &cm.shape, 1, r * k_local, k_local)?;
-                let kc = row_slice_bytes(&c_raw, &cm.shape, 1, q_total + r * k_local, k_local)?;
-                let vc = row_slice_bytes(&c_raw, &cm.shape, 1, 2 * q_total + r * v_local, v_local)?;
+                let (kl, vl) = (k_locals[r], v_locals[r]);
+                let qc = row_slice_bytes(&c_raw, &cm.shape, 1, k_offs[r], kl)?;
+                let kc = row_slice_bytes(&c_raw, &cm.shape, 1, q_total + k_offs[r], kl)?;
+                let vc = row_slice_bytes(&c_raw, &cm.shape, 1, 2 * q_total + v_offs[r], vl)?;
                 c_ranks.push(concat_rows(&[qc, kc, vc]));
-                let qs = row_slice_bytes(&s_raw, &sm.shape, 1, r * k_local, k_local)?;
-                let ks = row_slice_bytes(&s_raw, &sm.shape, 1, q_total + r * k_local, k_local)?;
-                let vs = row_slice_bytes(&s_raw, &sm.shape, 1, 2 * q_total + r * v_local, v_local)?;
+                let qs = row_slice_bytes(&s_raw, &sm.shape, 1, k_offs[r], kl)?;
+                let ks = row_slice_bytes(&s_raw, &sm.shape, 1, q_total + k_offs[r], kl)?;
+                let vs = row_slice_bytes(&s_raw, &sm.shape, 1, 2 * q_total + v_offs[r], vl)?;
                 s_ranks.push(concat_rows(&[qs, ks, vs]));
             }
             attn_tensors.push(ShardedTensor {
@@ -68,16 +84,22 @@ fn prepare_qwen4_layer(
                 dtype: "nvfp4_e2m1",
                 layout: "nvfp4_raw",
                 global_scale: eff,
-                shape: vec![(2 * k_local + v_local) as i64, cm.shape[1] as i64],
+                shape: vec![(2 * k_locals[0] + v_locals[0]) as i64, cm.shape[1] as i64],
                 per_rank: c_ranks,
+                per_shape: (0..tp)
+                    .map(|r| vec![(2 * k_locals[r] + v_locals[r]) as i64, cm.shape[1] as i64])
+                    .collect(),
             });
             attn_tensors.push(ShardedTensor {
                 canon: format!("layers.{i}.linear_attn.in_proj_qkv.weight_scale"),
                 dtype: "fp8_e4m3",
                 layout: "nvfp4_raw",
                 global_scale: eff,
-                shape: vec![(2 * k_local + v_local) as i64, sm.shape[1] as i64],
+                shape: vec![(2 * k_locals[0] + v_locals[0]) as i64, sm.shape[1] as i64],
                 per_rank: s_ranks,
+                per_shape: (0..tp)
+                    .map(|r| vec![(2 * k_locals[r] + v_locals[r]) as i64, sm.shape[1] as i64])
+                    .collect(),
             });
         } else {
             let key = format!("{qkv_pref}.weight");
@@ -88,17 +110,18 @@ fn prepare_qwen4_layer(
             let eb = dtype.elem_bytes();
             let mut per_rank = Vec::with_capacity(tp);
             for r in 0..tp {
+                let (kl, vl) = (k_locals[r], v_locals[r]);
                 let q = bytes_to_fp16_raw(
                     dtype,
-                    row_slice_bytes(&raw, &m.shape, eb, r * k_local, k_local)?,
+                    row_slice_bytes(&raw, &m.shape, eb, k_offs[r], kl)?,
                 )?;
                 let k = bytes_to_fp16_raw(
                     dtype,
-                    row_slice_bytes(&raw, &m.shape, eb, q_total + r * k_local, k_local)?,
+                    row_slice_bytes(&raw, &m.shape, eb, q_total + k_offs[r], kl)?,
                 )?;
                 let v = bytes_to_fp16_raw(
                     dtype,
-                    row_slice_bytes(&raw, &m.shape, eb, 2 * q_total + r * v_local, v_local)?,
+                    row_slice_bytes(&raw, &m.shape, eb, 2 * q_total + v_offs[r], vl)?,
                 )?;
                 per_rank.push(concat_rows(&[&q, &k, &v]));
             }
@@ -107,8 +130,11 @@ fn prepare_qwen4_layer(
                 dtype: "fp16",
                 layout: "row_major",
                 global_scale: 1.0,
-                shape: vec![(2 * k_local + v_local) as i64, m.shape[1] as i64],
+                shape: vec![(2 * k_locals[0] + v_locals[0]) as i64, m.shape[1] as i64],
                 per_rank,
+                per_shape: (0..tp)
+                    .map(|r| vec![(2 * k_locals[r] + v_locals[r]) as i64, m.shape[1] as i64])
+                    .collect(),
             });
         }
 
@@ -125,17 +151,18 @@ fn prepare_qwen4_layer(
         let ceb = cm.dtype.elem_bytes();
         let mut c_per_rank = Vec::with_capacity(tp);
         for r in 0..tp {
+            let (kl, vl) = (k_locals[r], v_locals[r]);
             let q = bytes_to_fp16_raw(
                 cm.dtype,
-                row_slice_bytes(&craw, &cm.shape, ceb, r * k_local, k_local)?,
+                row_slice_bytes(&craw, &cm.shape, ceb, k_offs[r], kl)?,
             )?;
             let k = bytes_to_fp16_raw(
                 cm.dtype,
-                row_slice_bytes(&craw, &cm.shape, ceb, q_total + r * k_local, k_local)?,
+                row_slice_bytes(&craw, &cm.shape, ceb, q_total + k_offs[r], kl)?,
             )?;
             let v = bytes_to_fp16_raw(
                 cm.dtype,
-                row_slice_bytes(&craw, &cm.shape, ceb, 2 * q_total + r * v_local, v_local)?,
+                row_slice_bytes(&craw, &cm.shape, ceb, 2 * q_total + v_offs[r], vl)?,
             )?;
             c_per_rank.push(concat_rows(&[&q, &k, &v]));
         }
@@ -144,21 +171,32 @@ fn prepare_qwen4_layer(
             dtype: "fp16",
             layout: "row_major",
             global_scale: 1.0,
-            shape: vec![(2 * k_local + v_local) as i64, ccols as i64],
+            shape: vec![(2 * k_locals[0] + v_locals[0]) as i64, ccols as i64],
             per_rank: c_per_rank,
+            per_shape: (0..tp)
+                .map(|r| vec![(2 * k_locals[r] + v_locals[r]) as i64, ccols as i64])
+                .collect(),
         });
 
         for sub in ["in_proj_z", "in_proj_a", "in_proj_b"] {
-            attn_tensors.extend(prepare_sharded_linear(
+            // in_proj_z rows = v_total; in_proj_a/b rows = lin_v_heads. Both follow gdn_v.
+            let add_w: Vec<usize> = if sub == "in_proj_z" {
+                kv_widths.clone()
+            } else {
+                (0..tp).map(|r| plan.gdn_v_at(r)).collect()
+            };
+            attn_tensors.extend(crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_linear(
                 store,
                 &format!("{lp}.linear_attn.{sub}"),
                 &format!("layers.{i}.linear_attn.{sub}"),
                 0,
                 tp,
                 expert_threads,
+                Some(&add_w),
             )?);
         }
-        let nv_local = spec.lin_v_heads / tp;
+        let nv_locals: Vec<usize> = (0..tp).map(|r| plan.gdn_v_at(r)).collect();
+        let nv_offs = crate::tp3_shard::shard_offsets(&nv_locals);
         for sub in ["A_log", "dt_bias"] {
             let key = format!("{lp}.linear_attn.{sub}");
             let m = store
@@ -168,7 +206,7 @@ fn prepare_qwen4_layer(
             let eb = m.dtype.elem_bytes();
             let mut per_rank = Vec::with_capacity(tp);
             for r in 0..tp {
-                let sl = row_slice_bytes(&raw, &m.shape, eb, r * nv_local, nv_local)?;
+                let sl = row_slice_bytes(&raw, &m.shape, eb, nv_offs[r], nv_locals[r])?;
                 per_rank.push(bytes_to_f32_raw(m.dtype, sl)?);
             }
             attn_tensors.push(ShardedTensor {
@@ -176,21 +214,26 @@ fn prepare_qwen4_layer(
                 dtype: "fp32",
                 layout: "row_major",
                 global_scale: 1.0,
-                shape: vec![nv_local as i64],
+                shape: vec![nv_locals[0] as i64],
                 per_rank,
+                per_shape: if crate::tp3_shard::is_uniform(&nv_locals) {
+                    Vec::new()
+                } else {
+                    nv_locals.iter().map(|h| vec![*h as i64]).collect()
+                },
             });
         }
-        attn_tensors.extend(prepare_sharded_linear(
+        attn_tensors.extend(crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_linear(
             store,
             &format!("{lp}.linear_attn.out_proj"),
             &format!("layers.{i}.linear_attn.out_proj"),
             1,
             tp,
             expert_threads,
+            Some(&kv_widths),
         )?);
     } else {
         let q_pref = format!("{lp}.self_attn.q_proj");
-        let local_qh = spec.num_q_heads / tp;
         if let Some((ck, sk, eff)) = nvfp4_linear_info(store, &q_pref)? {
             let cm = store
                 .meta(&ck)
@@ -199,7 +242,6 @@ fn prepare_qwen4_layer(
                 .meta(&sk)
                 .ok_or_else(|| anyhow::anyhow!("missing '{sk}'"))?;
             if cm.shape[0] == 2 * spec.num_q_heads * spec.head_dim {
-                let chunk_rows = local_qh * 2 * spec.head_dim;
                 let (c_raw, s_raw) = (store.read_tensor(&ck)?, store.read_tensor(&sk)?);
                 let (mut qc_r, mut gc_r, mut qs_r, mut gs_r) = (
                     Vec::with_capacity(tp),
@@ -208,8 +250,27 @@ fn prepare_qwen4_layer(
                     Vec::with_capacity(tp),
                 );
                 for r in 0..tp {
-                    let c_sl = row_slice_bytes(&c_raw, &cm.shape, 1, r * chunk_rows, chunk_rows)?;
-                    let s_sl = row_slice_bytes(&s_raw, &sm.shape, 1, r * chunk_rows, chunk_rows)?;
+                    let local_qh = qh_locals[r];
+                    let blocks: Vec<(usize, usize)> = q_head_orders[r]
+                        .iter()
+                        .map(|&h| (h * 2 * spec.head_dim, 2 * spec.head_dim))
+                        .collect();
+                    let c_g = crate::pack_qwen4::pack_qwen4_linear::row_blocks_gather_bytes(
+                        &c_raw,
+                        cm.shape[0] as usize,
+                        cm.shape[1] as usize,
+                        1,
+                        &blocks,
+                    )?;
+                    let s_g = crate::pack_qwen4::pack_qwen4_linear::row_blocks_gather_bytes(
+                        &s_raw,
+                        sm.shape[0] as usize,
+                        sm.shape[1] as usize,
+                        1,
+                        &blocks,
+                    )?;
+                    let c_sl: &[u8] = &c_g;
+                    let s_sl: &[u8] = &s_g;
                     let (q_c, g_c) =
                         deinterleave_q_and_gate(c_sl, local_qh, spec.head_dim, cm.shape[1])?;
                     let (q_s, g_s) =
@@ -219,48 +280,60 @@ fn prepare_qwen4_layer(
                     qs_r.push(q_s);
                     gs_r.push(g_s);
                 }
-                let q_rows = (local_qh * spec.head_dim) as i64;
+                let q_row_vec: Vec<i64> = q_cols_widths.iter().map(|w| *w as i64).collect();
                 attn_tensors.push(ShardedTensor {
                     canon: format!("layers.{i}.self_attn.q_proj.weight_packed"),
                     dtype: "nvfp4_e2m1",
                     layout: "nvfp4_raw",
                     global_scale: eff,
-                    shape: vec![q_rows, cm.shape[1] as i64],
+                    shape: vec![q_row_vec[0], cm.shape[1] as i64],
                     per_rank: qc_r,
+                    per_shape: q_row_vec.iter().map(|h| vec![*h, cm.shape[1] as i64]).collect(),
                 });
                 attn_tensors.push(ShardedTensor {
                     canon: format!("layers.{i}.self_attn.q_proj.weight_scale"),
                     dtype: "fp8_e4m3",
                     layout: "nvfp4_raw",
                     global_scale: eff,
-                    shape: vec![q_rows, sm.shape[1] as i64],
+                    shape: vec![q_row_vec[0], sm.shape[1] as i64],
                     per_rank: qs_r,
+                    per_shape: q_row_vec.iter().map(|h| vec![*h, sm.shape[1] as i64]).collect(),
                 });
                 attn_tensors.push(ShardedTensor {
                     canon: format!("layers.{i}.self_attn.q_gate_proj.weight_packed"),
                     dtype: "nvfp4_e2m1",
                     layout: "nvfp4_raw",
                     global_scale: eff,
-                    shape: vec![q_rows, cm.shape[1] as i64],
+                    shape: vec![q_row_vec[0], cm.shape[1] as i64],
                     per_rank: gc_r,
+                    per_shape: q_row_vec.iter().map(|h| vec![*h, cm.shape[1] as i64]).collect(),
                 });
                 attn_tensors.push(ShardedTensor {
                     canon: format!("layers.{i}.self_attn.q_gate_proj.weight_scale"),
                     dtype: "fp8_e4m3",
                     layout: "nvfp4_raw",
                     global_scale: eff,
-                    shape: vec![q_rows, sm.shape[1] as i64],
+                    shape: vec![q_row_vec[0], sm.shape[1] as i64],
                     per_rank: gs_r,
+                    per_shape: q_row_vec.iter().map(|h| vec![*h, sm.shape[1] as i64]).collect(),
                 });
+            } else if q_head_permuted {
+                bail!(
+                    "layers.{i}: NVFP4 q_proj without fused gate is not supported with a \
+                     permuted q-head split (TP3 GQA fix)"
+                );
             } else {
-                attn_tensors.extend(prepare_sharded_linear(
-                    store,
-                    &q_pref,
-                    &format!("layers.{i}.self_attn.q_proj"),
-                    0,
-                    tp,
-                    expert_threads,
-                )?);
+                attn_tensors.extend(
+                    crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_linear(
+                        store,
+                        &q_pref,
+                        &format!("layers.{i}.self_attn.q_proj"),
+                        0,
+                        tp,
+                        expert_threads,
+                        Some(&q_cols_widths),
+                    )?,
+                );
             }
         } else {
             let qk = format!("{q_pref}.weight");
@@ -268,14 +341,25 @@ fn prepare_qwen4_layer(
                 .meta(&qk)
                 .ok_or_else(|| anyhow::anyhow!("missing '{qk}'"))?;
             if qm.shape[0] == 2 * spec.num_q_heads * spec.head_dim {
-                let chunk_rows = local_qh * 2 * spec.head_dim;
                 let (q_dtype, raw) = read_tensor_fp16_if_fp8(store, &qk)?;
                 let eb = q_dtype.elem_bytes();
                 let (mut q_per_rank, mut g_per_rank) =
                     (Vec::with_capacity(tp), Vec::with_capacity(tp));
                 for r in 0..tp {
-                    let sl = row_slice_bytes(&raw, &qm.shape, eb, r * chunk_rows, chunk_rows)?;
-                    let fp16 = bytes_to_fp16_raw(q_dtype, sl)?;
+                    let local_qh = qh_locals[r];
+                    let blocks: Vec<(usize, usize)> = q_head_orders[r]
+                        .iter()
+                        .map(|&h| (h * 2 * spec.head_dim, 2 * spec.head_dim))
+                        .collect();
+                    let gathered =
+                        crate::pack_qwen4::pack_qwen4_linear::row_blocks_gather_bytes(
+                            &raw,
+                            qm.shape[0] as usize,
+                            qm.shape[1] as usize,
+                            eb,
+                            &blocks,
+                        )?;
+                    let fp16 = bytes_to_fp16_raw(q_dtype, &gathered)?;
                     let (q_only, q_gate) = deinterleave_q_and_gate(
                         &fp16,
                         local_qh,
@@ -285,7 +369,11 @@ fn prepare_qwen4_layer(
                     q_per_rank.push(q_only);
                     g_per_rank.push(q_gate);
                 }
-                let sh = vec![(local_qh * spec.head_dim) as i64, spec.hidden_size as i64];
+                let sh = vec![q_cols_widths[0] as i64, spec.hidden_size as i64];
+                let q_per_shape: Vec<Vec<i64>> = q_cols_widths
+                    .iter()
+                    .map(|w| vec![*w as i64, spec.hidden_size as i64])
+                    .collect();
                 attn_tensors.push(ShardedTensor {
                     canon: format!("layers.{i}.self_attn.q_proj.weight"),
                     dtype: "fp16",
@@ -293,6 +381,7 @@ fn prepare_qwen4_layer(
                     global_scale: 1.0,
                     shape: sh.clone(),
                     per_rank: q_per_rank,
+                    per_shape: q_per_shape.clone(),
                 });
                 attn_tensors.push(ShardedTensor {
                     canon: format!("layers.{i}.self_attn.q_gate_proj.weight"),
@@ -301,15 +390,28 @@ fn prepare_qwen4_layer(
                     global_scale: 1.0,
                     shape: sh,
                     per_rank: g_per_rank,
+                    per_shape: q_per_shape,
                 });
+            } else if q_head_permuted {
+                attn_tensors.push(
+                    crate::pack_qwen4::pack_qwen4_linear::prepare_head_gathered_fp16(
+                        store,
+                        &qk,
+                        format!("layers.{i}.self_attn.q_proj.weight"),
+                        0,
+                        &q_head_orders,
+                        spec.head_dim,
+                    )?,
+                );
             } else {
-                attn_tensors.push(prepare_sharded_fp16(
+                attn_tensors.push(crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_fp16(
                     store,
                     &qk,
                     format!("layers.{i}.self_attn.q_proj.weight"),
                     0,
                     tp,
                     expert_threads,
+                    Some(&q_cols_widths),
                 )?);
             }
         }
@@ -331,14 +433,28 @@ fn prepare_qwen4_layer(
             tp,
             expert_threads,
         )?);
-        attn_tensors.extend(prepare_sharded_linear(
-            store,
-            &format!("{lp}.self_attn.o_proj"),
-            &format!("layers.{i}.self_attn.o_proj"),
-            1,
-            tp,
-            expert_threads,
-        )?);
+        if q_head_permuted {
+            attn_tensors.push(
+                crate::pack_qwen4::pack_qwen4_linear::prepare_head_gathered_fp16(
+                    store,
+                    &format!("{lp}.self_attn.o_proj.weight"),
+                    format!("layers.{i}.self_attn.o_proj.weight"),
+                    1,
+                    &q_head_orders,
+                    spec.head_dim,
+                )?,
+            );
+        } else {
+            attn_tensors.extend(crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_linear(
+                store,
+                &format!("{lp}.self_attn.o_proj"),
+                &format!("layers.{i}.self_attn.o_proj"),
+                1,
+                tp,
+                expert_threads,
+                Some(&q_cols_widths),
+            )?);
+        }
     }
 
     let moe = prepare_moe_or_dense_mlp(
@@ -364,14 +480,16 @@ fn prepare_qwen4_layer(
             &sh_u,
             &format!("layers.{i}.mlp.shared_expert.gate_up_proj"),
             tp,
+            Some(&shared_widths),
         )?);
-        post_moe_tensors.extend(prepare_sharded_linear(
+        post_moe_tensors.extend(crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_linear(
             store,
             &sh_d,
             &format!("layers.{i}.mlp.shared_expert.down_proj"),
             1,
             tp,
             expert_threads,
+            Some(&shared_widths),
         )?);
     } else if store.has(&format!("{sh_gu}.weight")) || store.has(&format!("{sh_gu}.weight_packed"))
     {
@@ -380,14 +498,16 @@ fn prepare_qwen4_layer(
             &sh_gu,
             &format!("layers.{i}.mlp.shared_expert.gate_up_proj"),
             tp,
+            Some(&shared_widths),
         )?);
-        post_moe_tensors.extend(prepare_sharded_linear(
+        post_moe_tensors.extend(crate::pack_qwen4::pack_qwen4_linear::prepare_sharded_linear(
             store,
             &sh_d,
             &format!("layers.{i}.mlp.shared_expert.down_proj"),
             1,
             tp,
             expert_threads,
+            Some(&shared_widths),
         )?);
     }
 
@@ -424,7 +544,15 @@ pub(crate) fn emit_sharded_phase(
 ) -> Result<()> {
     let lm_pref = format!("{}.lm_head.weight", spec.prefix);
     if let Some(lm_key) = store.resolve_key(&["lm_head.weight", &lm_pref]) {
-        emit_sharded_fp16(writers, store, &lm_key, "lm_head.weight", 0)?;
+        let vocab_w = spec.tp_plan.vocab.clone();
+        crate::pack_qwen4::pack_qwen4_linear::emit_sharded_fp16_w(
+            writers,
+            store,
+            &lm_key,
+            "lm_head.weight",
+            0,
+            Some(&vocab_w),
+        )?;
     } else if !spec.tie_word_embeddings {
         bail!("lm_head.weight missing in Qwen4 checkpoint (and tie_word_embeddings=false)");
     }

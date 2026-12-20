@@ -21,6 +21,7 @@ use crate::scheduler::PenaltyHistoryCsr;
 
 mod shortlist;
 mod spec;
+mod vocab_gather;
 use self::shortlist::try_gather_shortlist;
 pub(crate) use self::shortlist::{Shortlist, covers_nucleus_for, shortlist_for};
 #[cfg(test)]
@@ -523,7 +524,9 @@ pub(in crate::engine) fn sample_standard_step(
     validate_seeds(sampling, seq_seeds, bu)?;
     let b = bu as i32;
     let sharded = runner.lm_head_is_sharded();
-    let (local_vocab, vocab_offset) = shard_vocab_range(vocab_size, rank, world_size, sharded);
+    let shards = vocab_gather::uneven_shards(vocab_size, world_size, sharded);
+    let (local_vocab, vocab_offset) =
+        vocab_gather::vocab_range(shards.as_deref(), vocab_size, rank, world_size, sharded);
     apply_penalties_bias_and_mask(
         sess,
         rank,

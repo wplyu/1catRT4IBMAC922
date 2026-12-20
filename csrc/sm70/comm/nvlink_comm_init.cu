@@ -1211,7 +1211,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
       st = alloc_shared(&group->pair_buf[s][r], onecat::comm::kPairSlotBytes, 0,
                         true);
       if (st != ONECAT_OK) return st;
-      if (world_size == 2 || world_size == 4) {
+      if (world_size == 2 || world_size == 4 ||
+      (world_size == 3 && onecat::comm::ll_w3_enabled())) {
         // Pre-fill sentinel 0x7F7F across every 16-bit half slot.
         st = alloc_shared(&group->push_buf[s][r], push_slot_bytes, 0x7F, true);
         if (st != ONECAT_OK) return st;
@@ -1258,7 +1259,8 @@ OnecatStatus onecat_comm_create_local_p2p(const OnecatSession* sessions,
         cudaMalloc(&group->pair_done_counter[r], sizeof(uint32_t)));
     ONECAT_CUDA_CHECK(
         cudaMemset(group->pair_done_counter[r], 0, sizeof(uint32_t)));
-    if (world_size == 2 || world_size == 4) {
+    if (world_size == 2 || world_size == 4 ||
+      (world_size == 3 && onecat::comm::ll_w3_enabled())) {
       const size_t ll_ar_cnt_bytes =
           static_cast<size_t>(onecat::comm::kLlArBlocks) * sizeof(uint32_t);
       ONECAT_CUDA_CHECK(cudaMalloc(&group->ll_ar_counter[r], ll_ar_cnt_bytes));

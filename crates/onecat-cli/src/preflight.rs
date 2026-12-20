@@ -42,8 +42,8 @@ pub(crate) struct PreflightModel {
 ///
 /// Never creates `.1cw` packs, never touches `~/.cache/1cat/packs`, and never allocates GPU memory.
 pub(crate) fn preflight_model_and_overlays(input: &PreflightInput<'_>) -> Result<PreflightModel> {
-    if !matches!(input.tp, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {})", input.tp);
+    if !matches!(input.tp, 1 | 2 | 3 | 4 | 8) {
+        bail!("tp_size must be 1, 2, 3, 4, or 8 (got {})", input.tp);
     }
     if input.pp == 0 {
         bail!("pp_size must be >= 1 (got 0)");

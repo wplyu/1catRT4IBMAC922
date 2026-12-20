@@ -1,0 +1,24 @@
+[Unit]
+Description=1CatRT Qwen4-35B-A3B TP3 inference service B (GPU3-5, node8, :18001)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wade
+Group=wade
+WorkingDirectory=/home/wade/1catrt/src/crates
+ExecStart=/usr/local/bin/qwen4-tp3b-run.sh
+Restart=on-failure
+RestartSec=15
+# 冷启动：pack 在 /disk2 机械盘（87.5 MB/s），冷读 26.5 GB ≈ 300 s
+TimeoutStartSec=600
+KillMode=control-group
+KillSignal=SIGTERM
+TimeoutStopSec=60
+SuccessExitStatus=143
+LimitMEMLOCK=infinity
+LimitSTACK=infinity
+
+[Install]
+WantedBy=multi-user.target

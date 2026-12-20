@@ -126,7 +126,7 @@ impl Qwen4ExecView<'_> {
             && mtp.kv_arena.block_size == 16
             && kv_is_unscaled
             && (sh.local_q_heads % (sh.local_kv_heads * 4)) == 0
-            && (num_seqs * (sh.local_q_heads / 4)) <= 1024;
+            && (num_seqs * ((sh.local_q_heads + 3) / 4)) <= 1024;
         let can_union_prefill = num_tokens >= 32
             && sh.head_dim == 256
             && mtp.kv_arena.block_size == 16

@@ -84,6 +84,8 @@ pub(crate) struct Qwen4Spec {
     pub(crate) ple_conv_kernel_size: i64,
     pub(crate) use_hc: bool,
     pub(crate) tie_word_embeddings: bool,
+    /// Per-rank TP geometry (uneven for tp=3, uniform otherwise).
+    pub(crate) tp_plan: crate::tp3_shard::TpPlan,
 }
 
 /// Packs Qwen4-MoE / Qwen3.8-Flash-Next / Qwen3.5-3.6-MoE (+ optional PLE, DFlash2, or
@@ -118,8 +120,8 @@ pub fn pack_qwen4_to_onecw_with_options(
 ) -> Result<PackSummary> {
     let t0 = Instant::now();
     let tp = opts.tp_size;
-    if !matches!(tp, 1 | 2 | 4) {
-        bail!("Qwen4 packer supports tp_size in {{1, 2, 4}} (got {tp})");
+    if !matches!(tp, 1 | 2 | 3 | 4 | 8) {
+        bail!("Qwen4 packer supports tp_size in {{1, 2, 3, 4, 8}} (got {tp})");
     }
     fs::create_dir_all(out_dir)
         .with_context(|| format!("failed to create '{}'", out_dir.display()))?;
@@ -229,12 +231,14 @@ pub fn pack_qwen4_to_onecw_with_options(
         w.finish_replicated_phase()?;
     }
     if shard_embed {
-        emit_sharded_fp16(
+        let vocab_w = spec.tp_plan.vocab.clone();
+        crate::pack_qwen4::pack_qwen4_linear::emit_sharded_fp16_w(
             &mut writers,
             &store,
             &format!("{}.embed_tokens.weight", spec.prefix),
             "embed_tokens.weight",
             0,
+            Some(&vocab_w),
         )?;
     }
     emit_sharded_phase(
@@ -366,33 +370,33 @@ fn parse_qwen4_spec(model_dir: &Path, store: &RawSafetensorsStore, tp: usize) ->
             layer_types.len()
         );
     }
-    if !vocab_size.is_multiple_of(tp) {
-        bail!("Qwen4 vocab_size={vocab_size} is not divisible by tp={tp}");
-    }
-    if !num_q_heads.is_multiple_of(tp) {
-        bail!("Qwen4 num_attention_heads={num_q_heads} is not divisible by tp={tp}");
-    }
-    if num_kv_heads == 0
-        || (num_kv_heads >= tp && !num_kv_heads.is_multiple_of(tp))
-        || (num_kv_heads < tp && !tp.is_multiple_of(num_kv_heads))
-    {
-        bail!("Qwen4 num_key_value_heads={num_kv_heads} is incompatible with tp={tp}");
-    }
-    if !moe_inter.is_multiple_of(tp) {
-        bail!("Qwen4 moe_intermediate_size={moe_inter} is not divisible by tp={tp}");
-    }
-    if shared_inter > 0 && !shared_inter.is_multiple_of(tp) {
-        bail!("Qwen4 shared_expert_intermediate_size={shared_inter} is not divisible by tp={tp}");
-    }
-    if layer_types
-        .iter()
-        .any(|t| t == "linear_attention" || t == "gdn")
-        && (!lin_k_heads.is_multiple_of(tp) || !lin_v_heads.is_multiple_of(tp))
-    {
-        bail!(
-            "Qwen4 GDN heads (linear_num_key_heads={lin_k_heads}, linear_num_value_heads={lin_v_heads}) are not divisible by tp={tp}"
-        );
-    }
+    // Uneven-TP aware geometry check. For tp in {1,2,4,8} this reproduces the legacy
+    // equal split; tp=3 produces the 6/6/4 q-head plan with fully replicated KV heads.
+    let tp_plan = crate::tp3_shard::TpPlan::new(
+        num_q_heads,
+        num_kv_heads,
+        moe_inter,
+        shared_inter,
+        vocab_size,
+        lin_k_heads,
+        lin_v_heads,
+        tp,
+        16,
+    )
+    .with_context(|| {
+        format!(
+            "Qwen4 geometry (q={num_q_heads}, kv={num_kv_heads}, moe_inter={moe_inter}, \
+             vocab={vocab_size}, gdn_k={lin_k_heads}, gdn_v={lin_v_heads}) is not TP{tp}-shardable"
+        )
+    })?;
+    info!(
+        tp_plan_q = ?tp_plan.q_heads,
+        tp_plan_kv = ?tp_plan.kv_local,
+        tp_plan_moe = ?tp_plan.moe_inter,
+        tp_plan_vocab = ?tp_plan.vocab,
+        kv_full_replicate = tp_plan.kv_full_replicate,
+        "Qwen4 TP shard plan resolved"
+    );
 
     let prefix = detect_prefix(store);
     let use_hc = store.has(&format!("{prefix}.hyper_connection_mixer.hc_norm.weight"));
@@ -457,6 +461,7 @@ fn parse_qwen4_spec(model_dir: &Path, store: &RawSafetensorsStore, tp: usize) ->
         ple_conv_kernel_size: opt_u(text, "ple_conv_kernel_size").unwrap_or(4) as i64,
         use_hc,
         tie_word_embeddings,
+        tp_plan,
     })
 }
 

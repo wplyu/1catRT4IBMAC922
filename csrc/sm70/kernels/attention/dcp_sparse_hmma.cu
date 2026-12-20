@@ -1183,7 +1183,7 @@ template <OnecatKvCodec kCodec>
 OnecatStatus launch_dcp_sparse_hmma_typed(const OnecatDcpPagedLseDesc* d,
                                           int dev_id, cudaStream_t cu_stream) {
   const int32_t dcp_mask = d->dcp_size - 1;
-  const int32_t dcp_shift = dcp_pow2_shift(d->dcp_size);
+  const int32_t dcp_shift = onecat::dcp_detail::dcp_shift_code(d->dcp_size);
   const int32_t q_per_kv_local = d->local_q_heads / d->num_kv_heads;
   const int32_t group_q = d->dcp_size * q_per_kv_local;
   const int64_t rows_per_sub = static_cast<int64_t>(d->num_tokens) * d->local_q_heads;

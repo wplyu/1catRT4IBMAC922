@@ -198,6 +198,7 @@ impl DeepseekV41Rank {
             chunk_bytes: 16 * 1024 * 1024,
             repack_qpn2: false,
             strict_plan: false,
+            offload_moe_layers: Vec::new(),
         };
         let arena = WeightArena::load_rank(
             sess,

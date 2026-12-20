@@ -40,8 +40,11 @@ __global__ __launch_bounds__(256, 4) void dcp_map_slots_kernel(
   const int32_t off = vs - vb * block_size;
   if (vb == virtual_dummy_block) {
     phys_slots[t] = phys_dummy_block * block_size + off;
-  } else if ((vb & dcp_mask) == dcp_rank) {
-    phys_slots[t] = (vb >> dcp_shift) * block_size + off;
+  } else if (dcp_shift >= 0 ? ((vb & dcp_mask) == dcp_rank)
+                            : (vb % (dcp_mask + 1) == dcp_rank)) {
+    const int32_t pblk =
+        (dcp_shift >= 0) ? (vb >> dcp_shift) : (vb / (dcp_mask + 1));
+    phys_slots[t] = pblk * block_size + off;
   } else {
     phys_slots[t] = -1;
   }
@@ -304,9 +307,86 @@ __global__ __launch_bounds__(kWarpsPerCta * 32, 4) void dcp_lse_combine_n_kernel
   }
 }
 
+// ============================================================================
+// 3. Q-Head Pad / Unpad (uneven TP, e.g. TP3 6+6+4 q heads -> uniform hq_pad)
+// ============================================================================
+
+template <int32_t kWarpsPerCta>
+__global__ __launch_bounds__(kWarpsPerCta * 32, 4) void dcp_copy_heads_kernel(
+    const __half* __restrict__ src, __half* __restrict__ dst,
+    const int32_t* __restrict__ slot_map, int32_t num_tokens,
+    int32_t dst_heads, int32_t src_heads, int32_t head_dim) {
+  const int32_t warp = static_cast<int32_t>(threadIdx.x >> 5);
+  const int32_t lane = static_cast<int32_t>(threadIdx.x & 31);
+  const int32_t row = static_cast<int32_t>(blockIdx.x) * kWarpsPerCta + warp;
+  if (row >= num_tokens * dst_heads) {
+    return;
+  }
+  const int32_t tok = row / dst_heads;
+  const int32_t slot = row - tok * dst_heads;
+  const int32_t s_head = __ldg(slot_map + slot);
+  const int32_t vec_d = head_dim >> 3;
+  uint4* pd = reinterpret_cast<uint4*>(dst) + static_cast<int64_t>(row) * vec_d;
+  if (s_head < 0) {
+    const uint4 z = make_uint4(0u, 0u, 0u, 0u);
+    for (int32_t i = lane; i < vec_d; i += 32) {
+      pd[i] = z;
+    }
+    return;
+  }
+  const uint4* ps = reinterpret_cast<const uint4*>(src) +
+                    (static_cast<int64_t>(tok) * src_heads + s_head) * vec_d;
+  for (int32_t i = lane; i < vec_d; i += 32) {
+    pd[i] = __ldg(ps + i);
+  }
+}
+
 }  // namespace
 
 extern "C" {
+
+OnecatStatus onecat_attn_dcp_copy_heads(const OnecatDcpCopyHeadsDesc* desc,
+                                        OnecatStream stream) {
+  if (desc == nullptr || desc->src == nullptr || desc->dst == nullptr ||
+      desc->slot_map == nullptr) {
+    onecat::detail::set_last_error(
+        "onecat_attn_dcp_copy_heads: null descriptor or pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  if (desc->num_tokens <= 0) {
+    return ONECAT_OK;
+  }
+  if (desc->dst_heads <= 0 || desc->src_heads <= 0 || desc->head_dim <= 0 ||
+      (desc->head_dim & 7) != 0) {
+    onecat::detail::set_last_error(
+        "onecat_attn_dcp_copy_heads: invalid heads/head_dim (head_dim % 8 == 0)");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  onecat::detail::ScopedDevice dev_guard(
+      onecat::detail::unwrap_stream_device(stream));
+  if (dev_guard.err != cudaSuccess) {
+    return onecat::detail::check_cuda(dev_guard.err,
+                                      "onecat_attn_dcp_copy_heads");
+  }
+  const int32_t total_rows = desc->num_tokens * desc->dst_heads;
+  const bool use_1warp = (total_rows <= 64);
+  const dim3 grid(use_1warp ? static_cast<unsigned int>(total_rows)
+                            : static_cast<unsigned int>(ceil_div(total_rows, 4)));
+  const dim3 block(use_1warp ? 32u : 128u);
+  cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
+  const __half* src = static_cast<const __half*>(desc->src);
+  __half* dst = static_cast<__half*>(desc->dst);
+  if (use_1warp) {
+    dcp_copy_heads_kernel<1><<<grid, block, 0, cu_stream>>>(
+        src, dst, desc->slot_map, desc->num_tokens, desc->dst_heads,
+        desc->src_heads, desc->head_dim);
+  } else {
+    dcp_copy_heads_kernel<4><<<grid, block, 0, cu_stream>>>(
+        src, dst, desc->slot_map, desc->num_tokens, desc->dst_heads,
+        desc->src_heads, desc->head_dim);
+  }
+  return check_kernel_launch("onecat_attn_dcp_copy_heads");
+}
 
 OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
                                        OnecatStream stream) {
@@ -319,8 +399,7 @@ OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
   if (desc->num_tokens <= 0) {
     return ONECAT_OK;
   }
-  if (desc->block_size <= 0 || desc->dcp_size < 2 ||
-      (desc->dcp_size & (desc->dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
+  if (desc->block_size <= 0 || desc->dcp_size < 2 || desc->dcp_rank < 0 ||
       desc->dcp_rank >= desc->dcp_size) {
     onecat::detail::set_last_error(
         "onecat_attn_dcp_map_slots: invalid block_size/dcp_size/dcp_rank");
@@ -333,7 +412,9 @@ OnecatStatus onecat_attn_dcp_map_slots(const OnecatDcpSlotMapDesc* desc,
                                       "onecat_attn_dcp_map_slots");
   }
   const int32_t mask = desc->dcp_size - 1;
-  const int32_t shift = pow2_shift(desc->dcp_size);
+  const int32_t shift =
+      ((desc->dcp_size & (desc->dcp_size - 1)) == 0) ? pow2_shift(desc->dcp_size)
+                                                     : -1;
   const dim3 grid(ceil_div(desc->num_tokens, 256));
   const dim3 block(256);
   dcp_map_slots_kernel<<<grid, block, 0,

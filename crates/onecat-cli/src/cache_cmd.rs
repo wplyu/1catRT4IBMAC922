@@ -48,7 +48,7 @@ pub(crate) fn resolve_auto_tp(
             let mut hdr_buf = [0u8; 80];
             if f.read_exact(&mut hdr_buf).is_ok()
                 && let Ok(hdr) = OnecwHeader::from_bytes(&hdr_buf)
-                && matches!(hdr.tp_size, 1 | 2 | 4 | 8)
+                && matches!(hdr.tp_size, 1 | 2 | 3 | 4 | 8)
             {
                 return hdr.tp_size as usize;
             }

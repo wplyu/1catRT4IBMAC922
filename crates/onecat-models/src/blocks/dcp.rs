@@ -5,14 +5,16 @@
 use anyhow::{Result, bail};
 use onecat_ops::attention as ops_attn;
 use onecat_ops::comm as ops_comm;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::tensor as ops_tensor;
 use onecat_ops::{
-    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDcpLseCombineDesc, OnecatDcpPagedLseDesc,
-    OnecatDcpSlotMapDesc, OnecatDtype, OnecatStream, Session,
+    Comm, DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDcpCopyHeadsDesc, OnecatDcpLseCombineDesc,
+    OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc, OnecatDtype, OnecatStream, Session,
 };
 use onecat_weights::WeightArena;
 
 use super::{PagedKvArena, require_comm};
+use crate::qwen4_moe::prof::mark_sub;
 
 /// Inputs for one DCP-sharded paged / QSA-sparse attention dispatch.
 pub struct DcpAttentionArgs<'a> {
@@ -47,12 +49,22 @@ pub struct DcpAttentionState {
     pub dcp_rank: usize,
     pub group_base_rank: usize,
     pub local_q_heads: i32,
+    /// Padded per-rank q-head count for the uniform DCP all-gather payloads. Equals
+    /// `local_q_heads` on even TP (TP2/TP4); uneven TP (e.g. TP3 `[6,6,4]`) pads up to the
+    /// group max so every rank contributes equal bytes.
+    pub hq_pad: i32,
     pub head_dim: i32,
     pub max_step_tokens: usize,
     d_mapped_slots: DeviceBuffer,
     d_q_ag: DeviceBuffer,
     d_o_lse_send: DeviceBuffer,
     d_o_lse_recv: DeviceBuffer,
+    /// Uneven-TP padding scratch (`None` whenever `hq_pad == local_q_heads`).
+    d_slot_src: Option<DeviceBuffer>,
+    d_slot_dst: Option<DeviceBuffer>,
+    d_q_pad: Option<DeviceBuffer>,
+    d_gate_pad: Option<DeviceBuffer>,
+    d_out_pad: Option<DeviceBuffer>,
 }
 
 impl DcpAttentionState {
@@ -65,25 +77,71 @@ impl DcpAttentionState {
     }
 
     /// Exact scratch VRAM bytes allocated by [`Self::alloc`] for a given step geometry.
+    /// `hq_pad` is the padded per-rank q-head count (`== local_q_heads` on even TP).
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     pub fn scratch_vram_bytes(
         tp_size: usize,
         dcp_size: usize,
         max_step_tokens: usize,
         local_q_heads: usize,
+        hq_pad: usize,
         head_dim: usize,
     ) -> usize {
         if dcp_size <= 1 {
             return 0;
         }
-        let q_slice = max_step_tokens * local_q_heads * head_dim * 2;
-        let (_, slot_bytes) = Self::slot_bytes(max_step_tokens, local_q_heads, head_dim);
+        let hq_pad = hq_pad.max(local_q_heads).max(1);
+        let q_slice = max_step_tokens * hq_pad * head_dim * 2;
+        let (_, slot_bytes) = Self::slot_bytes(max_step_tokens, hq_pad, head_dim);
         let send_bytes = if dcp_size == 2 {
             slot_bytes
         } else {
             dcp_size * slot_bytes
         };
-        max_step_tokens * 4 + tp_size * q_slice + dcp_size * slot_bytes + tp_size * send_bytes
+        let pad_extra = if hq_pad != local_q_heads {
+            // d_q_pad + d_gate_pad + d_out_pad ([max_t, hq_pad, d] FP16) + the two i32 maps.
+            3 * max_step_tokens * hq_pad * head_dim * 2 + 4 * (hq_pad + local_q_heads)
+        } else {
+            0
+        };
+        max_step_tokens * 4
+            + tp_size * q_slice
+            + dcp_size * slot_bytes
+            + tp_size * send_bytes
+            + pad_extra
+    }
+
+    /// Builds the padded-slot maps for uneven q heads, in kv-group order.
+    ///
+    /// `slot_src[j]` = local head index placed in padded slot `j` (`< 0` = dummy slot that is
+    /// zero-filled), `slot_dst[i]` = padded slot of local head `i`. Group `g` owns padded
+    /// slots `[g*hq_pad/kv, (g+1)*hq_pad/kv)` and local heads `[g*local/kv, (g+1)*local/kv)`,
+    /// which keeps the SM70 kernel's `kvh = slot / (hq_pad / local_kv_heads)` exact.
+    #[inline]
+    fn head_pad_maps(
+        local_q_heads: i32,
+        hq_pad: i32,
+        local_kv_heads: i32,
+    ) -> Option<(Vec<i32>, Vec<i32>)> {
+        if hq_pad <= local_q_heads {
+            return None;
+        }
+        let qh = local_q_heads as usize;
+        let hp = hq_pad as usize;
+        let kv = local_kv_heads as usize;
+        let per_local = qh / kv;
+        let per_pad = hp / kv;
+        let mut src = vec![-1i32; hp];
+        let mut dst = vec![0i32; qh];
+        for i in 0..qh {
+            let g = i / per_local;
+            let pos = i - g * per_local;
+            let j = g * per_pad + pos;
+            src[j] = i as i32;
+            dst[i] = j as i32;
+        }
+        Some((src, dst))
     }
 
     /// Allocates all pre-sized GPU scratch buffers required by DCP attention (zero runtime malloc).
@@ -95,24 +153,62 @@ impl DcpAttentionState {
         dcp_size: usize,
         max_step_tokens: usize,
         local_q_heads: i32,
+        hq_pad: i32,
+        local_kv_heads: i32,
         head_dim: i32,
         stream: OnecatStream,
     ) -> Result<Self> {
-        if dcp_size < 2 || !dcp_size.is_power_of_two() || !tp_size.is_multiple_of(dcp_size) {
+        // Non-power-of-two dcp_size (e.g. TP3 -> 3) is supported by the SM70 DCP kernels via
+        // the exact modulo/division block map (`dcp_shift_code` returns the sentinel -1);
+        // only divisibility of tp_size matters.
+        if dcp_size < 2 || !tp_size.is_multiple_of(dcp_size) {
             bail!("DcpAttentionState::alloc: invalid tp_size={tp_size} dcp_size={dcp_size}");
         }
-        if rank >= tp_size || local_q_heads <= 0 || head_dim <= 0 {
+        if rank >= tp_size || local_q_heads <= 0 || head_dim <= 0 || local_kv_heads <= 0 {
             bail!(
                 "DcpAttentionState::alloc: invalid rank={rank} tp={tp_size} hq={local_q_heads} d={head_dim}"
             );
         }
+        let hq_pad = hq_pad.max(local_q_heads);
+        if hq_pad % local_kv_heads != 0 || local_q_heads % local_kv_heads != 0 {
+            bail!(
+                "DcpAttentionState::alloc: q heads {local_q_heads}->{hq_pad} not divisible by local_kv_heads {local_kv_heads}"
+            );
+        }
         let max_t = max_step_tokens.max(1);
-        let q_slice = max_t * (local_q_heads as usize) * (head_dim as usize) * 2;
-        let (_, max_slot) = Self::slot_bytes(max_t, local_q_heads as usize, head_dim as usize);
+        let hq = hq_pad as usize;
+        let d = head_dim as usize;
+        let q_slice = max_t * hq * d * 2;
+        let (_, max_slot) = Self::slot_bytes(max_t, hq, d);
         let max_send = if dcp_size == 2 {
             max_slot
         } else {
             dcp_size * max_slot
+        };
+        let maps = Self::head_pad_maps(local_q_heads, hq_pad, local_kv_heads);
+        let (d_slot_src, d_slot_dst, d_q_pad, d_gate_pad, d_out_pad) = match &maps {
+            Some((src, dst)) => {
+                let b_src = sess.alloc_buffer(src.len() * 4)?;
+                ops_mem::memcpy_h2d_slice_async(
+                    DeviceMutPtr::from_buf(&b_src),
+                    src.as_slice(),
+                    stream,
+                )?;
+                let b_dst = sess.alloc_buffer(dst.len() * 4)?;
+                ops_mem::memcpy_h2d_slice_async(
+                    DeviceMutPtr::from_buf(&b_dst),
+                    dst.as_slice(),
+                    stream,
+                )?;
+                (
+                    Some(b_src),
+                    Some(b_dst),
+                    Some(sess.alloc_buffer(q_slice)?),
+                    Some(sess.alloc_buffer(q_slice)?),
+                    Some(sess.alloc_buffer(q_slice)?),
+                )
+            }
+            None => (None, None, None, None, None),
         };
         Ok(Self {
             rank,
@@ -121,12 +217,18 @@ impl DcpAttentionState {
             dcp_rank: rank % dcp_size,
             group_base_rank: (rank / dcp_size) * dcp_size,
             local_q_heads,
+            hq_pad,
             head_dim,
             max_step_tokens: max_t,
             d_mapped_slots: sess.alloc_zeroed(max_t * 4, stream)?,
             d_q_ag: sess.alloc_buffer(tp_size * q_slice)?,
             d_o_lse_send: sess.alloc_buffer(dcp_size * max_slot)?,
             d_o_lse_recv: sess.alloc_buffer(tp_size * max_send)?,
+            d_slot_src,
+            d_slot_dst,
+            d_q_pad,
+            d_gate_pad,
+            d_out_pad,
         })
     }
 
@@ -181,10 +283,39 @@ impl DcpAttentionState {
             );
         }
         let comm_ref = require_comm(comm, "DcpAttentionState::forward_attention")?;
-        let hq = self.local_q_heads as usize;
+        let hq_loc = self.local_q_heads as usize;
+        let hq = self.hq_pad as usize;
         let d = self.head_dim as usize;
         let q_elems = num_tokens_u * hq * d;
         let (o_slice_bytes, slot_bytes) = Self::slot_bytes(num_tokens_u, hq, d);
+        let pad = hq != hq_loc;
+
+        // Uneven TP: pad this rank's q heads into the kv-group ordered `hq_pad` layout so the
+        // all-gather payload size matches on every rank.
+        let q_src = if pad {
+            let dst = self.d_q_pad.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("DcpAttentionState: uneven q heads without d_q_pad scratch")
+            })?;
+            let map = self.d_slot_src.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("DcpAttentionState: uneven q heads without d_slot_src")
+            })?;
+            ops_attn::attn_dcp_copy_heads(
+                &OnecatDcpCopyHeadsDesc {
+                    src: args.q.as_ptr(),
+                    dst: DeviceMutPtr::from_buf(dst).as_mut_ptr(),
+                    slot_map: DevicePtr::from_buf(map).as_typed_ptr::<i32>(),
+                    num_tokens: args.num_tokens,
+                    dst_heads: self.hq_pad,
+                    src_heads: self.local_q_heads,
+                    head_dim: self.head_dim,
+                },
+                stream,
+            )?;
+            DevicePtr::from_buf(dst)
+        } else {
+            args.q
+        };
+        mark_sub(stream, "dcp_pad");
 
         let q_bytes = q_elems * 2;
         let q_group = if self.dcp_size == 2 {
@@ -192,7 +323,7 @@ impl DcpAttentionState {
             let peer_rank = (self.group_base_rank + peer_sub) as i32;
             ops_comm::pair_exchange(
                 comm_ref,
-                args.q,
+                q_src,
                 DeviceMutPtr::from_buf_offset(&self.d_q_ag, peer_sub * q_bytes),
                 DeviceMutPtr::from_buf_offset(&self.d_q_ag, self.dcp_rank * q_bytes),
                 q_bytes,
@@ -203,7 +334,7 @@ impl DcpAttentionState {
         } else {
             ops_comm::all_gather(
                 comm_ref,
-                args.q,
+                q_src,
                 DeviceMutPtr::from_buf(&self.d_q_ag),
                 q_elems,
                 OnecatDtype::ONECAT_DTYPE_FP16,
@@ -211,6 +342,7 @@ impl DcpAttentionState {
             )?;
             DevicePtr::from_buf_offset(&self.d_q_ag, self.group_base_rank * q_bytes)
         };
+        mark_sub(stream, "dcp_qag");
 
         let kv = &args.kv_arena.layers[args.kv_layer_idx];
         let ks = DevicePtr::from_opt_buf(kv.k_scales.as_ref());
@@ -246,7 +378,7 @@ impl DcpAttentionState {
                 dcp_rank: self.dcp_rank as i32,
                 virtual_dummy_block: args.kv_arena.dummy_block,
                 phys_dummy_block: args.kv_arena.phys_dummy_block,
-                local_q_heads: self.local_q_heads,
+                local_q_heads: self.hq_pad,
                 num_kv_heads: args.kv_arena.local_kv_heads,
                 head_dim: self.head_dim,
                 block_size: args.kv_arena.block_size,
@@ -256,6 +388,7 @@ impl DcpAttentionState {
             },
             stream,
         )?;
+        mark_sub(stream, "dcp_attn");
 
         let (o0, l0, peer_o, peer_l, stride) = if self.dcp_size == 2 {
             let peer_sub = 1 - self.dcp_rank;
@@ -298,22 +431,80 @@ impl DcpAttentionState {
                 send_bytes as i64,
             )
         };
+        mark_sub(stream, "dcp_oag");
+        // Optional q_gate: pad into the `hq_pad` layout too (dummy slots get 0); the padded
+        // layout's dummy outputs are dropped right after the combine.
+        let gate_ptr = if args.q_gate.as_ptr().is_null() {
+            std::ptr::null()
+        } else if pad {
+            let dst = self.d_gate_pad.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("DcpAttentionState: uneven q heads without d_gate_pad")
+            })?;
+            let map = self.d_slot_src.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("DcpAttentionState: uneven q heads without d_slot_src")
+            })?;
+            ops_attn::attn_dcp_copy_heads(
+                &OnecatDcpCopyHeadsDesc {
+                    src: args.q_gate.as_ptr(),
+                    dst: DeviceMutPtr::from_buf(dst).as_mut_ptr(),
+                    slot_map: DevicePtr::from_buf(map).as_typed_ptr::<i32>(),
+                    num_tokens: args.num_tokens,
+                    dst_heads: self.hq_pad,
+                    src_heads: self.local_q_heads,
+                    head_dim: self.head_dim,
+                },
+                stream,
+            )?;
+            dst.as_ptr()
+        } else {
+            args.q_gate.as_ptr()
+        };
+
+        let (combine_out, padded_src) = if pad {
+            let dst = self.d_out_pad.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("DcpAttentionState: uneven q heads without d_out_pad")
+            })?;
+            (DeviceMutPtr::from_buf(dst).as_mut_ptr(), Some(dst))
+        } else {
+            (args.output.as_mut_ptr(), None)
+        };
         ops_attn::attn_dcp_lse_combine(
             &OnecatDcpLseCombineDesc {
                 out_partials: o0,
                 lse_partials: l0,
                 peer_out_base: peer_o,
                 peer_lse_base: peer_l,
-                q_gate: args.q_gate.as_ptr(),
-                output: args.output.as_mut_ptr(),
+                q_gate: gate_ptr,
+                output: combine_out,
                 peer_stride_bytes: stride,
                 num_tokens: args.num_tokens,
-                num_q_heads: self.local_q_heads,
+                num_q_heads: self.hq_pad,
                 head_dim: self.head_dim,
                 num_shards: self.dcp_size as i32,
             },
             stream,
-        )
+        )?;
+
+        // Drop the padding: gather this rank's own local q heads back out.
+        if let Some(src_pad) = padded_src {
+            let map = self.d_slot_dst.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("DcpAttentionState: uneven q heads without d_slot_dst")
+            })?;
+            ops_attn::attn_dcp_copy_heads(
+                &OnecatDcpCopyHeadsDesc {
+                    src: src_pad.as_ptr(),
+                    dst: args.output.as_mut_ptr(),
+                    slot_map: DevicePtr::from_buf(map).as_typed_ptr::<i32>(),
+                    num_tokens: args.num_tokens,
+                    dst_heads: self.local_q_heads,
+                    src_heads: self.hq_pad,
+                    head_dim: self.head_dim,
+                },
+                stream,
+            )?;
+        }
+        mark_sub(stream, "dcp_comb");
+        Ok(())
     }
 }
 
@@ -348,6 +539,41 @@ impl VocabParallelEmbed {
                 "unexpected embed_tokens.weight dim0={dim0} for vocab_size={vocab_size} tp={tp_size}"
             );
         }
+    }
+
+    /// Resolves `embed_tokens.weight` when the caller already knows the exact per-rank
+    /// (vocab_local, vocab_offset) — needed for uneven TP (TP3 vocab = 82774/82772/82772).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_from_arena_uneven(
+        arena: &WeightArena,
+        key: &str,
+        vocab_size: i32,
+        hidden_size: i32,
+        rank: usize,
+        tp_size: usize,
+        vocab_local: i32,
+        vocab_offset: i32,
+    ) -> Result<Self> {
+        let (meta, raw) = arena.get(key)?;
+        let dim0 = meta.shape.first().copied().unwrap_or(vocab_size as i64) as i32;
+        let (vl, vo, sharded) = if dim0 == vocab_size {
+            (vocab_size, 0, false)
+        } else if dim0 > 0 && dim0 == vocab_local && vocab_local < vocab_size {
+            (vocab_local, vocab_offset, true)
+        } else {
+            Self::classify_shape(dim0 as i64, vocab_size, rank, tp_size)?
+        };
+        Ok(Self {
+            weight: DevicePtr::from_raw(raw),
+            vocab_size,
+            vocab_local: vl,
+            vocab_offset: vo,
+            hidden_size,
+            rank,
+            tp_size,
+            sharded,
+            d_local_ids: None,
+        })
     }
 
     /// Resolves `embed_tokens.weight` from `arena`, auto-detecting replicated vs TP-sharded layout.

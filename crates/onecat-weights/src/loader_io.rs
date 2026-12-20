@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use onecat_ops::linear::{self as ops_linear, Wna16RepackArgs};
 use onecat_ops::mem as ops_mem;
 use onecat_ops::{
-    DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatDtype, OnecatError, OnecatQuantLayout,
-    OnecatStatus, Session, stream_sync,
+    DeviceBuffer, DeviceMutPtr, DevicePtr, HostMappedBuffer, OnecatDtype, OnecatError,
+    OnecatQuantLayout, OnecatStatus, Session, stream_sync,
 };
 use tracing::{debug, warn};
 
@@ -26,6 +26,23 @@ fn is_unsupported(err: &anyhow::Error) -> bool {
             ..
         })
     )
+}
+
+/// Resolves a unified weight offset to the CUDA address kernels read: the VRAM arena below
+/// `split_base`, or the device-mapped host DRAM arena at/above it (zero-copy MoE offload).
+#[inline]
+fn arena_dev_addr(
+    arena: &DeviceBuffer,
+    host_arena: Option<&HostMappedBuffer>,
+    split_base: usize,
+    byte_off: usize,
+) -> u64 {
+    if byte_off >= split_base
+        && let Some(h) = host_arena
+    {
+        return h.device_ptr() as u64 + (byte_off - split_base) as u64;
+    }
+    arena.offset_mut_ptr(byte_off) as u64
 }
 
 /// Multi-threaded pread of `[file_offset .. file_offset + total_len)` into `host_ptr`.
@@ -142,6 +159,8 @@ pub(crate) fn advise_dontneed(file: &File, offset: u64, len: u64) {
 pub(crate) fn repack_nvfp4_in_arena(
     sess: &Session,
     arena: &DeviceBuffer,
+    host_arena: Option<&HostMappedBuffer>,
+    split_base: usize,
     ordered_metas: &[OnecwTensorMeta],
     tensors: &mut HashMap<String, LoadedTensor>,
     strict_plan: bool,
@@ -212,8 +231,8 @@ pub(crate) fn repack_nvfp4_in_arena(
 
     let mut repacked = 0usize;
     for item in &items {
-        let raw_codes = DeviceMutPtr::from_buf_offset(arena, item.codes_offset);
-        let raw_scales = DeviceMutPtr::from_buf_offset(arena, item.scales_offset);
+        let raw_codes = DeviceMutPtr::from_raw_u64(arena_dev_addr(arena, host_arena, split_base, item.codes_offset));
+        let raw_scales = DeviceMutPtr::from_raw_u64(arena_dev_addr(arena, host_arena, split_base, item.scales_offset));
         match ops_linear::repack_nvfp4_to_qpn2(
             sess,
             raw_codes.as_const(),
@@ -315,6 +334,8 @@ pub(crate) fn infer_wna16_group_sizes(
 pub(crate) fn repack_wna16_in_arena(
     sess: &Session,
     arena: &DeviceBuffer,
+    host_arena: Option<&HostMappedBuffer>,
+    split_base: usize,
     ordered_metas: &[OnecwTensorMeta],
     tensors: &mut HashMap<String, LoadedTensor>,
     strict_plan: bool,
@@ -426,11 +447,11 @@ pub(crate) fn repack_wna16_in_arena(
     let stream = sess.compute_stream();
     let mut repacked = 0usize;
     for item in &items {
-        let raw_qw = DeviceMutPtr::from_buf_offset(arena, item.qw_offset);
-        let raw_sc = DeviceMutPtr::from_buf_offset(arena, item.sc_offset);
+        let raw_qw = DeviceMutPtr::from_raw_u64(arena_dev_addr(arena, host_arena, split_base, item.qw_offset));
+        let raw_sc = DeviceMutPtr::from_raw_u64(arena_dev_addr(arena, host_arena, split_base, item.sc_offset));
         let (raw_qz, dst_qz) = if item.has_zero_point {
             (
-                DeviceMutPtr::from_buf_offset(arena, item.qz_offset),
+                DeviceMutPtr::from_raw_u64(arena_dev_addr(arena, host_arena, split_base, item.qz_offset)),
                 DeviceMutPtr::from_buf(&stage_qz),
             )
         } else {

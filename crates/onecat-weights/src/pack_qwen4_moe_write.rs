@@ -24,13 +24,17 @@ pub(crate) fn write_moe_payload_for_rank(
                         format!("{canon_prefix}.experts.w13.weight"),
                         vec![
                             d.num_experts as i64,
-                            (2 * d.inter_local) as i64,
+                            (2 * d.inter_locals[r]) as i64,
                             d.hidden_size as i64,
                         ],
-                        d.w13_nbytes,
+                        d.w13_nbytes[r],
                         format!("{canon_prefix}.experts.w13.weight_scale_inv"),
-                        vec![d.num_experts as i64, (2 * d.nb_local) as i64, d.kb_h as i64],
-                        d.num_experts * 2 * d.nb_local * d.kb_h * 4,
+                        vec![
+                            d.num_experts as i64,
+                            (2 * d.nb_locals[r]) as i64,
+                            d.kb_h as i64,
+                        ],
+                        d.num_experts * 2 * d.nb_locals[r] * d.kb_h * 4,
                     )
                 } else {
                     (
@@ -38,12 +42,16 @@ pub(crate) fn write_moe_payload_for_rank(
                         vec![
                             d.num_experts as i64,
                             d.hidden_size as i64,
-                            d.inter_local as i64,
+                            d.inter_locals[r] as i64,
                         ],
-                        d.w2_nbytes,
+                        d.w2_nbytes[r],
                         format!("{canon_prefix}.experts.w2.weight_scale_inv"),
-                        vec![d.num_experts as i64, d.nb_h as i64, d.kb_local as i64],
-                        d.num_experts * d.nb_h * d.kb_local * 4,
+                        vec![
+                            d.num_experts as i64,
+                            d.nb_h as i64,
+                            d.kb_locals[r] as i64,
+                        ],
+                        d.num_experts * d.nb_h * d.kb_locals[r] * 4,
                     )
                 };
                 w.begin_streamed_tensor(
@@ -91,17 +99,17 @@ pub(crate) fn write_moe_payload_for_rank(
                         format!("{canon_prefix}.experts.w13.weight_packed"),
                         vec![
                             d.num_experts as i64,
-                            (2 * d.inter_local) as i64,
+                            (2 * d.inter_locals[r]) as i64,
                             (d.hidden_size / 2) as i64,
                         ],
-                        d.w13_c_nbytes,
+                        d.w13_c_nbytes[r],
                         format!("{canon_prefix}.experts.w13.weight_scale"),
                         vec![
                             d.num_experts as i64,
-                            (2 * d.inter_local) as i64,
+                            (2 * d.inter_locals[r]) as i64,
                             (d.hidden_size / 16) as i64,
                         ],
-                        d.w13_s_nbytes,
+                        d.w13_s_nbytes[r],
                         format!("{canon_prefix}.experts.w13.weight_scale_2"),
                     )
                 } else {
@@ -110,16 +118,16 @@ pub(crate) fn write_moe_payload_for_rank(
                         vec![
                             d.num_experts as i64,
                             d.hidden_size as i64,
-                            (d.inter_local / 2) as i64,
+                            (d.inter_locals[r] / 2) as i64,
                         ],
-                        d.w2_c_nbytes,
+                        d.w2_c_nbytes[r],
                         format!("{canon_prefix}.experts.w2.weight_scale"),
                         vec![
                             d.num_experts as i64,
                             d.hidden_size as i64,
-                            (d.inter_local / 16) as i64,
+                            (d.inter_locals[r] / 16) as i64,
                         ],
-                        d.w2_s_nbytes,
+                        d.w2_s_nbytes[r],
                         format!("{canon_prefix}.experts.w2.weight_scale_2"),
                     )
                 };
@@ -188,7 +196,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 "row_major",
                 vec![
                     data.num_experts as i64,
-                    (2 * data.inter_local) as i64,
+                    (2 * data.inter_locals[r]) as i64,
                     data.hidden_size as i64,
                 ],
                 w13.len() as u64,
@@ -204,7 +212,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 vec![
                     data.num_experts as i64,
                     data.hidden_size as i64,
-                    data.inter_local as i64,
+                    data.inter_locals[r] as i64,
                 ],
                 w2.len() as u64,
                 false,
@@ -214,7 +222,7 @@ pub(crate) fn write_moe_payload_for_rank(
         }
         PreparedMoePayload::DenseMlp {
             canon_prefix,
-            inter_local,
+            inter_locals,
             hidden_size,
             gate_up_per_rank,
             down_per_rank,
@@ -226,7 +234,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 Some(gu),
                 "fp16",
                 "row_major",
-                vec![(2 * *inter_local) as i64, *hidden_size as i64],
+                vec![(2 * inter_locals[r]) as i64, *hidden_size as i64],
                 gu.len() as u64,
                 false,
                 1.0,
@@ -237,7 +245,7 @@ pub(crate) fn write_moe_payload_for_rank(
                 Some(dn),
                 "fp16",
                 "row_major",
-                vec![*hidden_size as i64, *inter_local as i64],
+                vec![*hidden_size as i64, inter_locals[r] as i64],
                 dn.len() as u64,
                 false,
                 1.0,

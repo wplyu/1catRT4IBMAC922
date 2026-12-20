@@ -27,7 +27,8 @@ pub use mem::{DeviceMutPtr, DevicePtr, PinnedBuf};
 pub use norm_hc::HcPeerPool;
 
 pub use runtime::{
-    AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache, ONECAT_ABI_VERSION,
+    AbortCoord, BackendInfo, Comm, DeviceBuffer, DeviceInfo, Event, GraphCache,
+    HostMappedBuffer, ONECAT_ABI_VERSION,
     OnecatBackendCaps, OnecatBackendInfo, OnecatError, OnecatSmPartitionInfo, OnecatVramPoolStats,
     PinnedRing, Session, SmPartition, SmPartitionSupport, Stream, Tracer, VramPool, abi_version,
     device_count, device_query, last_error_message, probe_all_devices, query_backend_info,
@@ -56,8 +57,9 @@ pub fn ensure_eager_cuda_module_loading() {
 pub use onecat_sys::ffi::{
     ONECAT_NCCL_ID_BYTES, OnecatAttnResStackDesc, OnecatBoundedLmHeadDesc, OnecatC2PoolNormDesc,
     OnecatCommMoeRouteSumRmsNormDesc, OnecatCommRmsNormDesc, OnecatCommWideResDesc,
-    OnecatConcat5WayDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc, OnecatDcpPagedLseDesc,
-    OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc, OnecatDecodeRingAdvanceDesc,
+    OnecatConcat5WayDesc, OnecatDcpCopyHeadsDesc, OnecatDcpLseCombineDesc, OnecatDcpMqaKvWriteDesc,
+    OnecatDcpPagedLseDesc, OnecatDcpSlotMapDesc, OnecatDcpTokenSparseMqaDesc,
+    OnecatDecodeRingAdvanceDesc,
     OnecatDenseLinearExDesc, OnecatDequantNvfp4Desc, OnecatDequantWna16Desc,
     OnecatDsaIndexerPrepDesc, OnecatDtype, OnecatGdnSplitDesc, OnecatGdnStepDesc,
     OnecatGdnVerify3In1Desc, OnecatGdpStepDesc, OnecatGemmBf16Desc, OnecatGemmFp8Desc,
