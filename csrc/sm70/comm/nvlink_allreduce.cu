@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // 1Cat-vLLM 2.0.0 — L1 Full-Mesh NVLink P2P AllReduce (1-Shot & RS+AG) & AllGather (SM70).
 // SILICON HYGIENE: Zero local-memory spill (lmem == 0), <= 64 regs, 100% AOT sm_70.
+#include <cstdio>
 #include "comm/nvlink_comm_common.cuh"
 
 namespace onecat::comm {
@@ -18,8 +19,9 @@ template <int WORLD_SIZE, bool HALF>
 __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
     const P2PDevTable* __restrict__ tbl, const uint4* __restrict__ in_v,
     uint4* __restrict__ out_v, int npack, int self) {
-  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 4);
+  static_assert(WORLD_SIZE == 2 || WORLD_SIZE == 3 || WORLD_SIZE == 4);
   constexpr size_t kChanU4 = kLlArMaxBytes >> 4;
+  constexpr bool kHasP2 = (WORLD_SIZE == 3 || WORLD_SIZE == 4);
   const uint32_t parity = ld_global_cv_u32(tbl->ll_ar_counter + blockIdx.x) & 1u;
   const int first = static_cast<int>(blockIdx.x) * kLlArThreads +
                     static_cast<int>(threadIdx.x);
@@ -28,16 +30,19 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
   const uint4 kEmpty =
       make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 
-  const int p1 = (WORLD_SIZE == 2) ? (self ^ 1) : ((self + 1) & 3);
-  const int p2 = (WORLD_SIZE == 4) ? ((self + 2) & 3) : 0;
+  const int p1 = (WORLD_SIZE == 2)   ? (self ^ 1)
+                 : (WORLD_SIZE == 3) ? ((self + 1) % 3)
+                                     : ((self + 1) & 3);
+  const int p2 = (WORLD_SIZE == 3)   ? ((self + 2) % 3)
+                 : (WORLD_SIZE == 4) ? ((self + 2) & 3)
+                                     : 0;
   const int p3 = (WORLD_SIZE == 4) ? ((self + 3) & 3) : 0;
   const size_t blk_off = static_cast<size_t>(blockIdx.x) * kLlArBlockStrideU4;
   uint4* const tx1 =
       tbl->ll_ar_buf[parity][p1] + static_cast<size_t>(self) * kChanU4;
-  uint4* const tx2 = (WORLD_SIZE == 4)
-                         ? (tbl->ll_ar_buf[parity][p2] +
-                            static_cast<size_t>(self) * kChanU4)
-                         : nullptr;
+  uint4* const tx2 = kHasP2 ? (tbl->ll_ar_buf[parity][p2] +
+                               static_cast<size_t>(self) * kChanU4)
+                            : nullptr;
   uint4* const tx3 = (WORLD_SIZE == 4)
                          ? (tbl->ll_ar_buf[parity][p3] +
                             static_cast<size_t>(self) * kChanU4)
@@ -48,19 +53,23 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
       const size_t s_off = blk_off + kLlArSentinelSlot;
       const uint4 zero_v = make_uint4(0u, 0u, 0u, 0u);
       st_volatile_v4_u32(tx1 + s_off, zero_v);
-      if constexpr (WORLD_SIZE == 4) {
+      if constexpr (kHasP2) {
         st_volatile_v4_u32(tx2 + s_off, zero_v);
+      }
+      if constexpr (WORLD_SIZE == 4) {
         st_volatile_v4_u32(tx3 + s_off, zero_v);
       }
       (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p1) * kChanU4 +
                                   s_off);
       st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + s_off,
                          kEmpty);
-      if constexpr (WORLD_SIZE == 4) {
+      if constexpr (kHasP2) {
         (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p2) * kChanU4 +
                                     s_off);
         st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + s_off,
                            kEmpty);
+      }
+      if constexpr (WORLD_SIZE == 4) {
         (void)ll_ar_poll_peer<HALF>(mine + static_cast<size_t>(p3) * kChanU4 +
                                     s_off);
         st_volatile_v4_u32(mine + static_cast<size_t>(p3) * kChanU4 + s_off,
@@ -72,11 +81,26 @@ __global__ __launch_bounds__(kLlArThreads) void p2p_ll_allreduce_kernel(
     for (int p = first; p < npack; p += stride, loc += kLlArThreads) {
       const uint4 own_v = ll_ar_escape_u4<HALF>(in_v[p]);
       st_volatile_v4_u32(tx1 + loc, own_v);
-      if constexpr (WORLD_SIZE == 4) {
+      if constexpr (kHasP2) {
         st_volatile_v4_u32(tx2 + loc, own_v);
+      }
+      if constexpr (WORLD_SIZE == 4) {
         st_volatile_v4_u32(tx3 + loc, own_v);
       }
-      if constexpr (WORLD_SIZE == 2) {
+      if constexpr (WORLD_SIZE == 3) {
+        const uint4 r0 =
+            (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
+        const uint4 r1 =
+            (self == 1) ? own_v : ll_ar_poll_peer<HALF>(mine + kChanU4 + loc);
+        const uint4 r2 = (self == 2)
+                             ? own_v
+                             : ll_ar_poll_peer<HALF>(mine + 2u * kChanU4 + loc);
+        out_v[p] = ll_ar_sum3<HALF>(r0, r1, r2);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p1) * kChanU4 + loc,
+                           kEmpty);
+        st_volatile_v4_u32(mine + static_cast<size_t>(p2) * kChanU4 + loc,
+                           kEmpty);
+      } else if constexpr (WORLD_SIZE == 2) {
         const uint4 r0 =
             (self == 0) ? own_v : ll_ar_poll_peer<HALF>(mine + loc);
         const uint4 r1 =
@@ -1156,12 +1180,40 @@ OnecatStatus p2p_all_reduce(OnecatComm comm, const void* send_buf,
   // tensors (<= 1,920 KiB, 16B aligned): tuned for full-mesh NVLink (80 CTAs).
   // Host-mapped PCIe skips the fixed 80-CTA spin grid to avoid PCIe Root
   // Complex contention and uses compact 1-shot / RS+AG instead (3x-9x faster).
-  if (g.all_p2p && (W == 2 || W == 4) && ptrs_vec16 && (total_bytes & 15u) == 0u &&
-      (total_bytes >> 4) <= kLlArMaxPayloadU4) {
+  const bool ll_w3 = (W == 3) && ll_w3_enabled();
+  if (total_bytes > (1u << 20)) {
+    static std::once_flag ar_path_once;
+    std::call_once(ar_path_once, [&]() {
+      const bool ll_ok = g.all_p2p && (W == 2 || W == 4 || ll_w3) && ptrs_vec16 &&
+                         (total_bytes & 15u) == 0u &&
+                         (total_bytes >> 4) <= kLlArMaxPayloadU4;
+      const char* path = ll_ok                      ? "LL-1RTT"
+                         : count <= kOneShotMaxElems ? "ONESHOT"
+                                                     : "RS+AG";
+      std::fprintf(stderr,
+                   "[AR-PATH] first all_reduce bytes=%zu count=%zu W=%d rank=%d "
+                   "path=%s ll_w3=%d p2p=%d\n",
+                   total_bytes, count, W, self, path, (int)ll_w3,
+                   (int)g.all_p2p);
+      std::fflush(stderr);
+    });
+  }
+  if (g.all_p2p && (W == 2 || W == 4 || ll_w3) && ptrs_vec16 &&
+      (total_bytes & 15u) == 0u && (total_bytes >> 4) <= kLlArMaxPayloadU4) {
     const int npack = static_cast<int>(total_bytes >> 4);
     const uint4* in_v = static_cast<const uint4*>(send_buf);
     uint4* out_v = static_cast<uint4*>(recv_buf);
-    if (W == 4) {
+    if (W == 3) {
+      if (dtype == ONECAT_DTYPE_FP16) {
+        p2p_ll_allreduce_kernel<3, true>
+            <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+                                                          npack, self);
+      } else {
+        p2p_ll_allreduce_kernel<3, false>
+            <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,
+                                                          npack, self);
+      }
+    } else if (W == 4) {
       if (dtype == ONECAT_DTYPE_FP16) {
         p2p_ll_allreduce_kernel<4, true>
             <<<kLlArBlocks, kLlArThreads, 0, cu_stream>>>(tbl, in_v, out_v,

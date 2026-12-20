@@ -318,6 +318,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
+        super::prof::mark_sub(stream, "hcm_norm");
 
         // Fast Volta SM70 Packed M8 fused mHC path for 1 <= M <= 8 (~800 GB/s,
         // ZERO SMEM weight staging, ZERO K-loop syncs, 2 launches total!).
@@ -348,11 +349,13 @@ impl Qwen4ExecView<'_> {
             if compute_inject && !inj_done && !do_inj {
                 self.run_hc_inject_fallback(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
             }
+            super::prof::mark_sub(stream, "hcm_up");
             return Ok(());
         }
 
         // Prefill / generic path: down-proj + SiLU(x / hc_count) + up-mix + optional inject.
         self.run_hc_down_silu(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
+        super::prof::mark_sub(stream, "hcm_down");
         if let Some(w_up) = self.fp16_up_ptr(hc, false) {
             ops_hc::hc_up_mix(
                 DevicePtr::from_buf(&sc.d_hc_lora),
@@ -376,6 +379,7 @@ impl Qwen4ExecView<'_> {
         if compute_inject && !inj_done {
             self.run_hc_inject_fallback(sess, hc, num_tokens, ws_ptr, ws_bytes, stream)?;
         }
+        super::prof::mark_sub(stream, "hcm_up");
         Ok(())
     }
 
@@ -531,7 +535,8 @@ impl Qwen4ExecView<'_> {
         } else {
             src_ptr
         };
-        self.run_hc_combine_step(
+        super::prof::mark_sub(stream, "hc_ar");
+        let r = self.run_hc_combine_step(
             DevicePtr::from_buf(&sc.d_hyper),
             DeviceMutPtr::from_buf(&sc.d_hyper),
             reduced_ptr,
@@ -539,7 +544,9 @@ impl Qwen4ExecView<'_> {
             num_tokens,
             false,
             stream,
-        )
+        )?;
+        super::prof::mark_sub(stream, "hc_comb");
+        Ok(r)
     }
 
     /// Lazily initializes the lockless 4-GPU NVLink P2P HyperConnection prefill peer pool

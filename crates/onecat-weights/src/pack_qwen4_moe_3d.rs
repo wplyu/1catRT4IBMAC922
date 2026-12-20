@@ -7,7 +7,7 @@ use crate::pack_ops::{dequant_fp8_block_to_fp16, infer_fp8_block_size};
 use crate::pack_qwen4::pack_qwen4_moe::{
     DenseMoeData, Fp8MoeChunk, Fp8MoeDims, Nvfp4MoeChunk, Nvfp4MoeDims, PreparedMoePayload,
 };
-use crate::pack_qwen4_aux::{append_col_split_tp, row_slice_bytes};
+use crate::pack_qwen4_aux::{append_col_split_tp, append_col_split_tp_w, row_slice_bytes};
 use crate::st_reader::RawSafetensorsStore;
 use crate::stream_writer::{bytes_to_f32_raw, bytes_to_fp16_raw};
 
@@ -20,12 +20,17 @@ pub(crate) fn prepare_per_expert_dense(
     moe_inter: usize,
     tp: usize,
 ) -> Result<PreparedMoePayload> {
-    let inter_local = moe_inter / tp;
+    // Uneven-TP aware widths (TP3: 192/160/160 for moe_inter=512, 32-aligned so the
+    // runtime MoE kernels and the target-layer split agree — see `tp3_shard::MOE_INTER_ALIGN`).
+    let inter_locals = crate::tp3_shard::moe_inter_split(moe_inter, tp, 16)?;
+    let inter_offs = crate::tp3_shard::shard_offsets(&inter_locals);
     let mut w13_per_rank: Vec<Vec<u8>> = (0..tp)
-        .map(|_| Vec::with_capacity(num_experts * 2 * inter_local * hidden_size * 2))
+        .map(|r| {
+            Vec::with_capacity(num_experts * 2 * inter_locals[r] * hidden_size * 2)
+        })
         .collect();
     let mut w2_per_rank: Vec<Vec<u8>> = (0..tp)
-        .map(|_| Vec::with_capacity(num_experts * hidden_size * inter_local * 2))
+        .map(|r| Vec::with_capacity(num_experts * hidden_size * inter_locals[r] * 2))
         .collect();
     for e in 0..num_experts {
         let gwk = format!("{base}.{e}.gate_proj.weight");
@@ -44,18 +49,25 @@ pub(crate) fn prepare_per_expert_dense(
         let uw = bytes_to_fp16_raw(um.dtype, &store.read_tensor(&uwk)?)?;
         let dw = bytes_to_fp16_raw(dm.dtype, &store.read_tensor(&dwk)?)?;
         for (r, slot) in w13_per_rank.iter_mut().enumerate().take(tp) {
-            let r_inter = r * inter_local;
-            slot.extend_from_slice(row_slice_bytes(&gw, &gm.shape, 2, r_inter, inter_local)?);
-            slot.extend_from_slice(row_slice_bytes(&uw, &um.shape, 2, r_inter, inter_local)?);
+            let (o, w) = (inter_offs[r], inter_locals[r]);
+            slot.extend_from_slice(row_slice_bytes(&gw, &gm.shape, 2, o, w)?);
+            slot.extend_from_slice(row_slice_bytes(&uw, &um.shape, 2, o, w)?);
         }
-        append_col_split_tp(&dw, hidden_size, moe_inter, 2, &mut w2_per_rank)?;
+        append_col_split_tp_w(
+            &dw,
+            hidden_size,
+            moe_inter,
+            2,
+            &mut w2_per_rank,
+            &inter_locals,
+        )?;
     }
     Ok(PreparedMoePayload::DenseExperts {
         canon_prefix: canon_mlp_prefix.to_string(),
         data: DenseMoeData {
             num_experts,
             hidden_size,
-            inter_local,
+            inter_locals: inter_locals.clone(),
             w13_per_rank,
             w2_per_rank,
         },
@@ -71,7 +83,10 @@ pub(crate) fn prepare_packed3d_dense(
     moe_inter: usize,
     tp: usize,
 ) -> Result<PreparedMoePayload> {
-    let inter_local = moe_inter / tp;
+    // Uneven-TP aware widths (TP3: 192/160/160 for moe_inter=512, 32-aligned so the
+    // runtime MoE kernels and the target-layer split agree — see `tp3_shard::MOE_INTER_ALIGN`).
+    let inter_locals = crate::tp3_shard::moe_inter_split(moe_inter, tp, 16)?;
+    let inter_offs = crate::tp3_shard::shard_offsets(&inter_locals);
     let guk = if store.has(&format!("{base}.gate_up_proj")) {
         format!("{base}.gate_up_proj")
     } else {
@@ -100,10 +115,12 @@ pub(crate) fn prepare_packed3d_dense(
     let gu_exp_bytes = 2 * moe_inter * hidden_size * 2;
     let d_exp_bytes = hidden_size * moe_inter * 2;
     let mut w13_per_rank: Vec<Vec<u8>> = (0..tp)
-        .map(|_| Vec::with_capacity(num_experts * 2 * inter_local * hidden_size * 2))
+        .map(|r| {
+            Vec::with_capacity(num_experts * 2 * inter_locals[r] * hidden_size * 2)
+        })
         .collect();
     let mut w2_per_rank: Vec<Vec<u8>> = (0..tp)
-        .map(|_| Vec::with_capacity(num_experts * hidden_size * inter_local * 2))
+        .map(|r| Vec::with_capacity(num_experts * hidden_size * inter_locals[r] * 2))
         .collect();
     for e in 0..num_experts {
         let gu_e = &gu_raw[e * gu_exp_bytes..(e + 1) * gu_exp_bytes];
@@ -111,25 +128,26 @@ pub(crate) fn prepare_packed3d_dense(
         let up_half = &gu_e[moe_inter * hidden_size * 2..];
         let half_shape = [moe_inter, hidden_size];
         for (r, slot) in w13_per_rank.iter_mut().enumerate().take(tp) {
-            let off = r * inter_local;
-            slot.extend_from_slice(row_slice_bytes(
-                gate_half,
-                &half_shape,
-                2,
-                off,
-                inter_local,
-            )?);
-            slot.extend_from_slice(row_slice_bytes(up_half, &half_shape, 2, off, inter_local)?);
+            let (off, w) = (inter_offs[r], inter_locals[r]);
+            slot.extend_from_slice(row_slice_bytes(gate_half, &half_shape, 2, off, w)?);
+            slot.extend_from_slice(row_slice_bytes(up_half, &half_shape, 2, off, w)?);
         }
         let d_e = &d_raw[e * d_exp_bytes..(e + 1) * d_exp_bytes];
-        append_col_split_tp(d_e, hidden_size, moe_inter, 2, &mut w2_per_rank)?;
+        append_col_split_tp_w(
+            d_e,
+            hidden_size,
+            moe_inter,
+            2,
+            &mut w2_per_rank,
+            &inter_locals,
+        )?;
     }
     Ok(PreparedMoePayload::DenseExperts {
         canon_prefix: canon_mlp_prefix.to_string(),
         data: DenseMoeData {
             num_experts,
             hidden_size,
-            inter_local,
+            inter_locals: inter_locals.clone(),
             w13_per_rank,
             w2_per_rank,
         },
@@ -145,7 +163,11 @@ pub(crate) fn prepare_packed3d_fp8(
     moe_inter: usize,
     tp: usize,
 ) -> Result<PreparedMoePayload> {
+    if !moe_inter.is_multiple_of(tp) {
+        bail!("3D/dense MoE path requires moe_inter={moe_inter} divisible by tp={tp} (uneven TP3 is supported on the per-expert paths)");
+    }
     let inter_local = moe_inter / tp;
+    let inter_locals: Vec<usize> = vec![inter_local; tp];
     let (guk, gusk) = if store.has(&format!("{base}.gate_up_proj_scale_inv")) {
         (
             format!("{base}.gate_up_proj"),
@@ -265,7 +287,7 @@ pub(crate) fn prepare_packed3d_fp8(
             data: DenseMoeData {
                 num_experts,
                 hidden_size,
-                inter_local,
+                inter_locals: inter_locals.clone(),
                 w13_per_rank,
                 w2_per_rank,
             },
@@ -336,13 +358,13 @@ pub(crate) fn prepare_packed3d_fp8(
         tp,
         hidden_size,
         moe_inter,
-        inter_local,
-        nb_local,
+        inter_locals: inter_locals.clone(),
+        nb_locals: vec![nb_local; tp],
         kb_h,
         nb_h,
-        kb_local,
-        w13_nbytes: (num_experts * 2 * inter_local * hidden_size) as u64,
-        w2_nbytes: (num_experts * hidden_size * inter_local) as u64,
+        kb_locals: vec![kb_local; tp],
+        w13_nbytes: vec![(num_experts * 2 * inter_local * hidden_size) as u64; tp],
+        w2_nbytes: vec![(num_experts * hidden_size * inter_local) as u64; tp],
     };
     Ok(PreparedMoePayload::Fp8Block {
         canon_prefix: canon_mlp_prefix.to_string(),
@@ -365,7 +387,11 @@ pub(crate) fn prepare_packed3d_nvfp4(
     moe_inter: usize,
     tp: usize,
 ) -> Result<PreparedMoePayload> {
+    if !moe_inter.is_multiple_of(tp) {
+        bail!("3D/dense MoE path requires moe_inter={moe_inter} divisible by tp={tp} (uneven TP3 is supported on the per-expert paths)");
+    }
     let inter_local = moe_inter / tp;
+    let inter_locals: Vec<usize> = vec![inter_local; tp];
     let (guck, gusk) = if store.has(&format!("{base}.gate_up_proj_packed")) {
         (
             format!("{base}.gate_up_proj_packed"),
@@ -505,11 +531,11 @@ pub(crate) fn prepare_packed3d_nvfp4(
         tp,
         hidden_size,
         moe_inter,
-        inter_local,
-        w13_c_nbytes: (num_experts * 2 * inter_local * (hidden_size / 2)) as u64,
-        w13_s_nbytes: (num_experts * 2 * inter_local * (hidden_size / 16)) as u64,
-        w2_c_nbytes: (num_experts * hidden_size * (inter_local / 2)) as u64,
-        w2_s_nbytes: (num_experts * hidden_size * (inter_local / 16)) as u64,
+        inter_locals: inter_locals.clone(),
+        w13_c_nbytes: vec![(num_experts * 2 * inter_local * (hidden_size / 2)) as u64; tp],
+        w13_s_nbytes: vec![(num_experts * 2 * inter_local * (hidden_size / 16)) as u64; tp],
+        w2_c_nbytes: vec![(num_experts * hidden_size * (inter_local / 2)) as u64; tp],
+        w2_s_nbytes: vec![(num_experts * hidden_size * (inter_local / 16)) as u64; tp],
     };
     Ok(PreparedMoePayload::Nvfp4 {
         canon_prefix: canon_mlp_prefix.to_string(),
@@ -565,7 +591,7 @@ pub(crate) fn prepare_dense_mlp_only(
     append_col_split_tp(&dw, hidden_size, dense_inter, 2, &mut down_per_rank)?;
     Ok(PreparedMoePayload::DenseMlp {
         canon_prefix: canon_mlp_prefix.to_string(),
-        inter_local: d_local,
+        inter_locals: vec![d_local; tp],
         hidden_size,
         gate_up_per_rank,
         down_per_rank,

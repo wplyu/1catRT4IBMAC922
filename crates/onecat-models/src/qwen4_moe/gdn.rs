@@ -460,11 +460,13 @@ impl Qwen4ExecView<'_> {
                 dt_bias_fp32: true,
                 gemma_norm: false,
             };
+            super::prof::mark_sub(stream, "gdn_proj");
             if sh.gdn_pool.verify_replay_enabled() {
                 ops_ssm::gdn_forward_vk(sess, &gdn_desc, stream)?;
             } else {
                 ops_ssm::gdn_forward(sess, &gdn_desc, stream)?;
             }
+            super::prof::mark_sub(stream, "gdn_scan");
         }
 
         let mut attn_oproj_fused_qpn8: Option<&'a PackedM8Weight> = None;
@@ -494,6 +496,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
+        super::prof::mark_sub(stream, "gdn_oproj");
         Ok(attn_oproj_fused_qpn8)
     }
 }

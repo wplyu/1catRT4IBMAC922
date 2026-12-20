@@ -28,7 +28,10 @@ mod mtp_sync;
 mod mtp_weights;
 mod pack;
 mod ple;
+mod tp3_geom;
 mod ple_prefetch;
+pub(crate) mod prof;
+mod route_stats;
 mod prefill_lane;
 mod qsa;
 mod qsa_prefill;
@@ -74,6 +77,7 @@ use self::shared::{
     Qwen4ExecView, Qwen4Scratch, Qwen4ScratchConfig, Qwen4Shared, resolve_loaded_lm_head_decision,
 };
 use self::types::{DFlash2State, PleScratch};
+use self::tp3_geom::RankGeom;
 use self::weights::{resolve_embed_and_lm_head, resolve_hc_weights, resolve_target_layers};
 
 /// Per-rank runner for Qwen4-MoE (mHC + PLE + GDN + QSA + 256-expert FP8 MoE + DFlash2).
@@ -171,20 +175,23 @@ impl Qwen4MoeRank {
         let tp_size = plan.tp_size;
         let hidden_size = model_cfg.hidden_size as i32;
         let vocab_size = model_cfg.vocab_size as i32;
-        let inter_local = (model_cfg.intermediate_size / tp_size).max(1) as i32;
-        let moe_inter_local = (model_cfg.moe_intermediate_size / tp_size).max(1) as i32;
-        let shared_inter_local = (model_cfg.shared_expert_intermediate_size / tp_size) as i32;
+        // Uneven-TP aware per-rank geometry (TP3: q 6/6/4, kv replicated 2/2/2, moe 176/160/160).
+        let geom = RankGeom::resolve(model_cfg, tp_size, rank)?;
+        let inter_local = geom.local_dense_inter(model_cfg.intermediate_size).max(1) as i32;
+        let moe_inter_local = geom.local_moe_inter() as i32;
+        let shared_inter_local = geom.local_shared_inter() as i32;
         let num_experts = model_cfg.num_experts.max(1) as i32;
         let top_k = model_cfg.num_experts_per_tok.max(1) as i32;
 
-        let local_q_heads = (model_cfg.num_attention_heads / tp_size) as i32;
-        let local_kv_heads = (model_cfg.num_key_value_heads / tp_size).max(1) as i32;
+        let local_q_heads = geom.local_q_heads() as i32;
+        let max_q_heads = geom.max_q_heads() as i32;
+        let local_kv_heads = geom.local_kv_heads() as i32;
         let head_dim = model_cfg.head_dim as i32;
         let rotary_dim = model_cfg.rotary_dim as i32;
         let block_size = plan.block_size as i32;
 
-        let gdn_k_heads_local = (model_cfg.linear_num_key_heads / tp_size) as i32;
-        let gdn_v_heads_local = (model_cfg.linear_num_value_heads / tp_size) as i32;
+        let gdn_k_heads_local = geom.local_gdn_k() as i32;
+        let gdn_v_heads_local = geom.local_gdn_v() as i32;
         let gdn_k_head_dim = model_cfg.linear_key_head_dim as i32;
         let gdn_v_head_dim = model_cfg.linear_value_head_dim as i32;
         let gdn_conv_kernel = model_cfg.linear_conv_kernel_dim as i32;
@@ -204,8 +211,16 @@ impl Qwen4MoeRank {
             (1, 1, hidden_size)
         };
 
-        let mut embed_lm =
-            resolve_embed_and_lm_head(&arena, model_cfg, rank, tp_size, vocab_size, use_hc)?;
+        let mut embed_lm = resolve_embed_and_lm_head(
+            &arena,
+            model_cfg,
+            rank,
+            tp_size,
+            vocab_size,
+            use_hc,
+            geom.local_vocab() as i32,
+            geom.vocab_offset() as i32,
+        )?;
         let resolved_layers = resolve_target_layers(&arena, model_cfg, use_hc)?;
         let mut layers = resolved_layers.layers;
         let num_kv_layers = resolved_layers.num_kv_layers;
@@ -328,6 +343,7 @@ impl Qwen4MoeRank {
             top_k,
             block_size,
             local_q_heads,
+            max_q_heads,
             local_kv_heads,
             head_dim,
             use_hc,
@@ -362,6 +378,8 @@ impl Qwen4MoeRank {
                 plan.dcp_size,
                 max_step_tokens,
                 local_q_heads,
+                max_q_heads,
+                local_kv_heads,
                 head_dim,
                 stream,
             )?)
@@ -516,6 +534,7 @@ impl Qwen4MoeRank {
                 max_tokens: max_step_tokens,
                 moe_decode_slots,
                 workspace_bytes: caches.workspace_bytes,
+                moe_stage_bytes: arena.max_host_layer_stage_bytes(),
             },
             stream,
         )?;
@@ -658,6 +677,7 @@ impl Qwen4MoeRank {
             top_k,
             norm_topk_prob: model_cfg.norm_topk_prob,
             local_q_heads,
+            max_q_heads,
             local_kv_heads,
             head_dim,
             rotary_dim,

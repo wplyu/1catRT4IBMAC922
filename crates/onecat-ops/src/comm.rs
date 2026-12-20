@@ -4,7 +4,7 @@
 use std::ffi::c_void;
 use std::ptr;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use onecat_sys::ffi::{
     ONECAT_NCCL_ID_BYTES, OnecatCommRmsNormDesc, OnecatDtype, OnecatP2pArConvRmsNormDesc,
     OnecatStatus, OnecatStream,
@@ -224,6 +224,35 @@ pub fn all_gather(
             stream,
         )
     })?;
+    Ok(())
+}
+
+/// Uneven-shard row gather, done entirely on device.
+///
+/// The SM70 `all_gather` requires the same element count from every rank, so a row whose
+/// shards are uneven (Qwen4 TP3 lm_head: [82774, 82774, 82772]) is gathered with the **widest**
+/// shard count into `pad_row` (whose stride is `max_shard * world_size`) and then compacted into
+/// `dst_row` (stride `full_v`) with one async D2D memcpy.  Nothing here blocks the host, so it is
+/// safe inside the per-round speculative verify loop (host-blocking P2P `send`/`recv` costs a
+/// full pipeline drain per row and collapsed prose sampling to ~8 tok/s).
+#[allow(clippy::too_many_arguments)]
+pub fn all_gather_row_padded(
+    comm: &Comm,
+    send_buf: DevicePtr,
+    pad_row: DeviceMutPtr,
+    dst_row: DeviceMutPtr,
+    max_shard: usize,
+    full_v: usize,
+    elem_bytes: usize,
+    dtype: OnecatDtype,
+    stream: OnecatStream,
+) -> Result<()> {
+    if max_shard == 0 || full_v == 0 {
+        return Ok(());
+    }
+    all_gather(comm, send_buf, pad_row, max_shard, dtype, stream)?;
+    let keep = full_v * elem_bytes;
+    crate::mem::memcpy_d2d_async(dst_row, DevicePtr::from_raw(pad_row.as_ptr()), keep, stream)?;
     Ok(())
 }
 

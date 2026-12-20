@@ -32,7 +32,9 @@ __device__ __forceinline__ int32_t dsa_dcp_filter_block(
     return phys_dummy_block;
   }
   if (dcp_mask == 0) return vb;
-  return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
+  if (dcp_shift >= 0) return ((vb & dcp_mask) == dcp_rank) ? (vb >> dcp_shift) : -1;
+  const int32_t dcp_size = dcp_mask + 1;  // non-power-of-two: exact modulo/division
+  return ((vb % dcp_size) == dcp_rank) ? (vb / dcp_size) : -1;
 }
 
 // Resolves token -> local physical row `pb * block_size + off`, or -1 if
@@ -675,7 +677,7 @@ OnecatStatus onecat_dsa_indexer_prep_int8(const OnecatDsaIndexerPrepDesc* desc,
       desc->block_table == nullptr || desc->token_to_seq == nullptr ||
       desc->positions == nullptr || desc->max_blocks_per_seq <= 0 ||
       desc->block_size <= 0 || (emit_weights && desc->idx_heads <= 0) ||
-      (dcp_size & (dcp_size - 1)) != 0 || desc->dcp_rank < 0 ||
+      desc->dcp_rank < 0 ||
       desc->dcp_rank >= dcp_size || !(desc->norm_eps >= 0.0f) ||
       !std::isfinite(desc->norm_eps)) {
     onecat::detail::set_last_error(
@@ -699,7 +701,8 @@ OnecatStatus onecat_dsa_indexer_prep_int8(const OnecatDsaIndexerPrepDesc* desc,
       desc->q_weights_out_fp32, desc->block_table, desc->token_to_seq,
       desc->positions, desc->num_tokens, desc->idx_heads,
       desc->max_blocks_per_seq, desc->block_size, dcp_size - 1,
-      dsa_pow2_shift(dcp_size), desc->dcp_rank, desc->virtual_dummy_block,
+      ((dcp_size & (dcp_size - 1)) == 0) ? dsa_pow2_shift(dcp_size) : -1,
+      desc->dcp_rank, desc->virtual_dummy_block,
       desc->phys_dummy_block, desc->norm_eps, desc->weights_scale);
   return check_kernel_launch("onecat_dsa_indexer_prep_int8");
 }
@@ -722,7 +725,7 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
       desc->block_table == nullptr || desc->token_to_seq == nullptr ||
       desc->positions == nullptr || desc->num_kv_heads <= 0 ||
       desc->head_dim <= 0 || desc->max_blocks_per_seq <= 0 ||
-      desc->block_size <= 0 || (dcp_size & (dcp_size - 1)) != 0 ||
+      desc->block_size <= 0 ||
       desc->dcp_rank < 0 || desc->dcp_rank >= dcp_size ||
       !(desc->fp8_amax_floor >= 0.0f) || !std::isfinite(desc->fp8_amax_floor)) {
     onecat::detail::set_last_error("onecat_dcp_mqa_kv_write: invalid arguments");
@@ -754,7 +757,8 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
   }
   cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
   const int32_t dcp_mask = dcp_size - 1;
-  const int32_t dcp_shift = dsa_pow2_shift(dcp_size);
+  const int32_t dcp_shift =
+      ((dcp_size & (dcp_size - 1)) == 0) ? dsa_pow2_shift(dcp_size) : -1;
   switch (desc->kv_codec) {
     case ONECAT_KV_FP16:
       return dispatch_dcp_mqa_kv_write<ONECAT_KV_FP16>(

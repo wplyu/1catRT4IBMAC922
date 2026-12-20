@@ -1358,3 +1358,43 @@ extern "C" OnecatStatus onecat_pinned_free(void* ptr) {
   }
   return onecat::detail::check_cuda(cudaFreeHost(ptr), "onecat_pinned_free");
 }
+
+// Zero-copy host weight storage: pinned + device-mapped host memory. Kernels read the
+// returned device pointer directly over NVLink2/PCIe; the host pointer is written by
+// the loader with plain pread/memcpy (no H2D staging).
+extern "C" OnecatStatus onecat_host_mapped_alloc(size_t bytes, void** host_out,
+                                                 void** dev_out) {
+  if (host_out == nullptr || dev_out == nullptr) {
+    onecat::detail::set_last_error("onecat_host_mapped_alloc: null out pointer");
+    return ONECAT_ERR_INVALID_ARG;
+  }
+  *host_out = nullptr;
+  *dev_out = nullptr;
+  if (bytes == 0) {
+    return ONECAT_OK;
+  }
+  void* h = nullptr;
+  OnecatStatus st = onecat::detail::check_cuda(
+      cudaHostAlloc(&h, bytes, cudaHostAllocMapped | cudaHostAllocPortable),
+      "onecat_host_mapped_alloc");
+  if (st != ONECAT_OK) {
+    return st;
+  }
+  void* d = nullptr;
+  st = onecat::detail::check_cuda(cudaHostGetDevicePointer(&d, h, 0),
+                                  "onecat_host_mapped_alloc(devptr)");
+  if (st != ONECAT_OK) {
+    cudaFreeHost(h);
+    return st;
+  }
+  *host_out = h;
+  *dev_out = d;
+  return ONECAT_OK;
+}
+
+extern "C" OnecatStatus onecat_host_mapped_free(void* host_ptr) {
+  if (host_ptr == nullptr) {
+    return ONECAT_OK;
+  }
+  return onecat::detail::check_cuda(cudaFreeHost(host_ptr), "onecat_host_mapped_free");
+}

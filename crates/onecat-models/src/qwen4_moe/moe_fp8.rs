@@ -5,6 +5,7 @@
 use std::ptr;
 
 use anyhow::Result;
+use onecat_ops::mem as ops_mem;
 use onecat_ops::moe as ops_moe;
 use onecat_ops::{
     DeviceBuffer, DeviceMutPtr, DevicePtr, OnecatMoeFusedDesc, OnecatMoeNvfp4GroupedDesc,
@@ -18,7 +19,10 @@ use crate::blocks::moe_dispatch::{
 };
 
 use super::shared::{Qwen4ExecView, qwen4_allow_skinny_single_pass_moe};
-use super::types::{HcWeights, MoeExpertsWeights};
+use super::types::{
+    HcWeights, MoeExpertFormat, MoeExpertsWeights, MoeHostStage,
+    MOE_HOST_STAGE_MIN_TOKENS,
+};
 
 impl Qwen4ExecView<'_> {
     #[inline]
@@ -311,6 +315,7 @@ impl Qwen4ExecView<'_> {
         moe: &MoeExpertsWeights,
         mlp_in_ptr: DevicePtr,
         rs_out_dst: Option<DeviceMutPtr>,
+        host_stage: Option<MoeHostStage>,
         w13_codes: DevicePtr,
         w13_scales: DevicePtr,
         w13_gscales: DevicePtr,
@@ -351,6 +356,56 @@ impl Qwen4ExecView<'_> {
                 (w13_codes, w13_scales, w2_codes, w2_scales, layout)
             };
 
+        // Host-offloaded expert shard (device-mapped node DRAM) on a prefill-sized batch:
+        // the grouped GEMM re-reads expert weights once per token tile, which over NVLink2
+        // (44 GB/s measured) is ~40x slower than VRAM. Copy this layer's shard into the VRAM
+        // staging buffer once per forward and let the GEMM run against VRAM instead.
+        let (st_w13_c, st_w13_s, st_w13_g, st_w2_c, st_w2_s, st_w2_g) = match host_stage {
+            Some(stage)
+                if num_tokens >= MOE_HOST_STAGE_MIN_TOKENS
+                    && stage.total() > 0
+                    && sc.d_moe_stage.len() >= stage.total() =>
+            {
+                let base = DeviceMutPtr::from_buf(&sc.d_moe_stage).as_u64();
+                let offs = stage.offsets();
+                let lens = [
+                    stage.w13_codes,
+                    stage.w13_scales,
+                    stage.w13_gscales,
+                    stage.w2_codes,
+                    stage.w2_scales,
+                    stage.w2_gscales,
+                ];
+                if sc.moe_stage_prefetched.replace(false) {
+                    // V1: the copy was issued at the top of this layer on the copy stream.
+                    ops_mem::stream_wait_event(stream, &sc.moe_stage_done)?;
+                } else {
+                    // Fallback (no prefetch for this layer): copy inline on the compute stream.
+                    let srcs =
+                        [eff_w13_c, eff_w13_s, w13_gscales, eff_w2_c, eff_w2_s, w2_gscales];
+                    for i in 0..6 {
+                        if lens[i] == 0 || srcs[i].is_null() {
+                            continue;
+                        }
+                        ops_mem::memcpy_d2d_async(
+                            DeviceMutPtr::from_raw_u64(base + offs[i] as u64),
+                            srcs[i],
+                            lens[i],
+                            stream,
+                        )?;
+                    }
+                }
+                let mut dsts = [DevicePtr::null(); 6];
+                for i in 0..6 {
+                    if lens[i] != 0 {
+                        dsts[i] = DevicePtr::from_raw_u64(base + offs[i] as u64);
+                    }
+                }
+                (dsts[0], dsts[1], dsts[2], dsts[3], dsts[4], dsts[5])
+            }
+            _ => (eff_w13_c, eff_w13_s, w13_gscales, eff_w2_c, eff_w2_s, w2_gscales),
+        };
+
         if eff_layout == OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_QPN2
             && qwen4_allow_skinny_single_pass_moe(
                 self.allow_global_bss_decode_kernels(),
@@ -375,13 +430,13 @@ impl Qwen4ExecView<'_> {
                 ws_bytes,
             );
             let weights = SkinnyMoeNvfp4Weights {
-                w13_qcodes: eff_w13_c,
-                w13_qscales: eff_w13_s,
-                w13_gscales,
+                w13_qcodes: st_w13_c,
+                w13_qscales: st_w13_s,
+                w13_gscales: st_w13_g,
                 w13_global_scale_host,
-                w2_qcodes: eff_w2_c,
-                w2_qscales: eff_w2_s,
-                w2_gscales,
+                w2_qcodes: st_w2_c,
+                w2_qscales: st_w2_s,
+                w2_gscales: st_w2_g,
                 w2_global_scale_host,
                 vec4_interleaved,
             };
@@ -392,20 +447,22 @@ impl Qwen4ExecView<'_> {
         self.run_moe_router_topk(
             sess, &moe.gate, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
         )?;
+        super::prof::mark_sub(stream, "moe_route");
         let (sh_out_ptr, sh_gate_ptr) = self
             .compute_shared_expert(sess, moe, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream)?;
+        super::prof::mark_sub(stream, "moe_shared");
         let out_dst = rs_out_dst.unwrap_or_else(|| DeviceMutPtr::from_buf(&sc.d_moe_out));
         ops_moe::moe_nvfp4_grouped_forward(
             sess,
             &OnecatMoeNvfp4GroupedDesc {
                 hidden_states: mlp_in_ptr.as_ptr(),
-                w13_codes: eff_w13_c.as_ptr(),
-                w13_scales: eff_w13_s.as_ptr(),
-                w13_gscales: w13_gscales.as_typed_ptr::<f32>(),
+                w13_codes: st_w13_c.as_ptr(),
+                w13_scales: st_w13_s.as_ptr(),
+                w13_gscales: st_w13_g.as_typed_ptr::<f32>(),
                 w13_global_scale_host,
-                w2_codes: eff_w2_c.as_ptr(),
-                w2_scales: eff_w2_s.as_ptr(),
-                w2_gscales: w2_gscales.as_typed_ptr::<f32>(),
+                w2_codes: st_w2_c.as_ptr(),
+                w2_scales: st_w2_s.as_ptr(),
+                w2_gscales: st_w2_g.as_typed_ptr::<f32>(),
                 w2_global_scale_host,
                 expert_ids: DevicePtr::from_buf(&sc.d_expert_ids).as_typed_ptr::<i32>(),
                 expert_weights: DevicePtr::from_buf(&sc.d_expert_weights).as_typed_ptr::<f32>(),
@@ -426,6 +483,101 @@ impl Qwen4ExecView<'_> {
             },
             stream,
         )?;
+        super::prof::mark_sub(stream, "moe_experts");
         Ok((true, false, rs_out_dst.is_some()))
+    }
+}
+
+impl Qwen4ExecView<'_> {
+    /// V1 (perf): issue this layer's host-offloaded expert-shard staging copy at the TOP of the
+    /// layer on `sess.copy_stream()`, so the DMA overlaps the layer's hyper-connection +
+    /// attention/GDN + all-reduce work instead of serialising in front of the MoE GEMM.
+    ///
+    /// Fences: `moe_stage_safe` (compute_stream -> copy_stream) keeps the previous layer's GEMM
+    /// from losing its input; `moe_stage_done` (copy_stream -> compute_stream) is awaited by
+    /// `run_moe_nvfp4` before the GEMM reads the staging buffer.
+    pub(super) fn prefetch_moe_host_stage(
+        &self,
+        sess: &Session,
+        moe: &MoeExpertsWeights,
+        num_tokens: i32,
+        compute_stream: OnecatStream,
+    ) -> Result<bool> {
+        let sc = self.scratch;
+        let Some(stage) = moe.host_stage else {
+            return Ok(false);
+        };
+        if num_tokens < MOE_HOST_STAGE_MIN_TOKENS
+            || stage.total() == 0
+            || sc.d_moe_stage.len() < stage.total()
+        {
+            return Ok(false);
+        }
+        let MoeExpertFormat::Nvfp4 {
+            w13_codes,
+            w13_scales,
+            w13_gscales,
+            w2_codes,
+            w2_scales,
+            w2_gscales,
+            qpn_w13_codes,
+            qpn_w13_scales,
+            qpn_w2_codes,
+            qpn_w2_scales,
+            ..
+        } = &moe.format
+        else {
+            return Ok(false);
+        };
+        let (eff_w13_c, eff_w13_s, eff_w2_c, eff_w2_s) =
+            if let (Some(qc13), Some(qs13), Some(qc2), Some(qs2)) =
+                (qpn_w13_codes, qpn_w13_scales, qpn_w2_codes, qpn_w2_scales)
+            {
+                (
+                    DevicePtr::from_buf(qc13),
+                    DevicePtr::from_buf(qs13),
+                    DevicePtr::from_buf(qc2),
+                    DevicePtr::from_buf(qs2),
+                )
+            } else {
+                (*w13_codes, *w13_scales, *w2_codes, *w2_scales)
+            };
+        let copy_stream = sess.copy_stream();
+        if copy_stream != compute_stream {
+            sc.moe_stage_safe.record(compute_stream)?;
+            ops_mem::stream_wait_event(copy_stream, &sc.moe_stage_safe)?;
+        }
+        let base = DeviceMutPtr::from_buf(&sc.d_moe_stage).as_u64();
+        let offs = stage.offsets();
+        let lens = [
+            stage.w13_codes,
+            stage.w13_scales,
+            stage.w13_gscales,
+            stage.w2_codes,
+            stage.w2_scales,
+            stage.w2_gscales,
+        ];
+        let srcs = [
+            eff_w13_c,
+            eff_w13_s,
+            *w13_gscales,
+            eff_w2_c,
+            eff_w2_s,
+            *w2_gscales,
+        ];
+        for i in 0..6 {
+            if lens[i] == 0 || srcs[i].is_null() {
+                continue;
+            }
+            ops_mem::memcpy_d2d_async(
+                DeviceMutPtr::from_raw_u64(base + offs[i] as u64),
+                srcs[i],
+                lens[i],
+                copy_stream,
+            )?;
+        }
+        sc.moe_stage_done.record(copy_stream)?;
+        sc.moe_stage_prefetched.set(true);
+        Ok(true)
     }
 }

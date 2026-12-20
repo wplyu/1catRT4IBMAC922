@@ -3,6 +3,7 @@
 // Streaming Loader, Pure-Rust Auto-Packer, Qwen4/DeepSeek-V4.1/Vision/PP4 Packers,
 // CPU Dequantizers, and Transparent Disk Pack Cache.
 
+pub mod tp3_shard;
 pub mod auto_pack;
 pub mod cache;
 pub mod format;

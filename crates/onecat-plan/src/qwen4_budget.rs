@@ -4,11 +4,24 @@
 
 use onecat_ops::DeviceInfo;
 
+/// `ONECAT_HC_M8=0|false|off` must agree with
+/// `onecat_models::qwen4_moe::pack::hc_m8_pack_enabled` so the budget and the loader match.
+fn hc_m8_pack_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("ONECAT_HC_M8").as_deref(),
+            Ok("0") | Ok("false") | Ok("off")
+        )
+    })
+}
+
+
 use crate::accel::{OnecwPackProbe, SpecAccelPolicy};
 use crate::capacity::VramBudget;
 use crate::config::{EngineConfig, KvCodecKind};
 use crate::lane::PrefillLanePlan;
-use crate::model_config::{ModelConfig, QuantScheme};
+use crate::model_config::{ModelConfig, ModelFamily, QuantScheme};
 
 use super::vram_budget::{
     CandidateEval, GIB, MIB, TIGHT_POST_BASE_BYTES, bytes_per_linear_param,
@@ -55,6 +68,12 @@ pub(crate) fn evaluate_qwen4_single(
         Some(p) => p.arena_bytes,
         None => estimate_qwen4_weights_bytes(config, model_cfg, has_dflash2, mtp_kv_layers, use_hc),
     };
+    // MoE expert host offload (`ONECAT_OFFLOAD_MOE_LAYERS`): those routed-expert shards are
+    // loaded into device-mapped node DRAM instead of VRAM. Shrink the weight estimate by
+    // exactly those bytes, otherwise the planner budgets KV blocks + `prefill_chunk` against
+    // VRAM the offload already freed (and pins prefill_chunk at its 512-token floor).
+    let estimated_weights_bytes =
+        estimated_weights_bytes.saturating_sub(estimate_offload_moe_bytes(config, model_cfg));
 
     let tp = config.tp_size.max(1);
     let max_batch = config.max_concurrency.max(1);
@@ -70,8 +89,8 @@ pub(crate) fn evaluate_qwen4_single(
         .max(spec_max_batch * (mtp_steps + 1))
         .max(256);
 
-    let gdn_k_local = model_cfg.linear_num_key_heads / tp;
-    let gdn_v_local = model_cfg.linear_num_value_heads / tp;
+    // Uneven TP (TP3: gdn k heads 6/5/5, v heads 12/10/10) -> budget with the largest rank.
+    let (gdn_k_local, gdn_v_local) = qwen4_gdn_locals_max(model_cfg, tp);
     let gdn_qkv_local = 2 * gdn_k_local * model_cfg.linear_key_head_dim
         + gdn_v_local * model_cfg.linear_value_head_dim;
     let num_gdn_layers = model_cfg.num_gdn_layers();
@@ -266,7 +285,7 @@ fn compute_qwen4_kv_block_bytes(
     mtp_kv_layers: usize,
 ) -> (u64, u64) {
     let qsa_layers = (local_full_layers as u64).max(1);
-    let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size.max(1)).max(1) as u64;
+    let local_kv_heads = super::capacity_local_kv_heads(model_cfg, config.tp_size.max(1)) as u64;
     let head_dim = model_cfg.head_dim as u64;
     let block_size = config.block_size as u64;
     let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
@@ -430,18 +449,19 @@ fn estimate_qwen4_scratch_bytes(
     let tp = config.tp_size.max(1);
     let h = model_cfg.hidden_size;
     let top_k = model_cfg.num_experts_per_tok.max(1);
-    let moe_inter_local = (model_cfg.moe_intermediate_size / tp).max(1);
+    let moe_inter_local = qwen4_moe_inter_max(model_cfg, tp).max(1);
     let runtime_ws = ((max_step_tokens * top_k * h * 2) + 32 * (MIB as usize))
         .clamp(160 * (MIB as usize), 320 * (MIB as usize));
     let prepack_ws = estimate_moe_prepack_ws(model_cfg, moe_inter_local, pack_probe);
     let workspace_bytes = runtime_ws.max(prepack_ws) as u64;
 
-    let local_q = (model_cfg.num_attention_heads / tp).max(1);
-    let local_kv = (model_cfg.num_key_value_heads / tp).max(1);
+    let (local_q, local_kv) = qwen4_attn_locals_max(model_cfg, tp);
     let q_dim_local = local_q * model_cfg.head_dim;
     let kv_dim_local = local_kv * model_cfg.head_dim;
-    let gdn_qkv_local = model_cfg.gdn_qkv_dim() / tp;
-    let gdn_v_local = model_cfg.gdn_v_dim() / tp;
+    let (gdn_k_local_b, gdn_v_local_b) = qwen4_gdn_locals_max(model_cfg, tp);
+    let gdn_qkv_local = 2 * gdn_k_local_b * model_cfg.linear_key_head_dim
+        + gdn_v_local_b * model_cfg.linear_value_head_dim;
+    let gdn_v_local = gdn_v_local_b * model_cfg.linear_value_head_dim;
     let qkv_cols = gdn_qkv_local.max(q_dim_local);
     let z_cols = gdn_v_local.max(q_dim_local);
     let hc_act_mult = if use_hc { 16usize } else { 0usize };
@@ -451,7 +471,7 @@ fn estimate_qwen4_scratch_bytes(
     let max_logit_rows = max_batch.max(spec_rbuf_nmax * (spec_steps + 1)).max(1);
     let logits_bytes = (max_logit_rows as u64) * (model_cfg.vocab_size as u64) * 4;
     let hot_lm_bytes = if spec_steps > 0 {
-        let local_v = (model_cfg.vocab_size / tp) as u64;
+        let local_v = qwen4_vocab_local_max(model_cfg, tp) as u64;
         if h == 2560 {
             (local_v * (h as u64) * 3) / 2
         } else {
@@ -464,7 +484,7 @@ fn estimate_qwen4_scratch_bytes(
         estimate_dcp_scratch_bytes(tp, dcp_size, max_step_tokens, local_q, model_cfg.head_dim);
     let total_layers = (num_kv_layers + num_gdn_layers) as u64;
     let moe_router_pack_bytes = total_layers * MIB;
-    let hc_m8_pack_bytes = if use_hc {
+    let hc_m8_pack_bytes = if use_hc && hc_m8_pack_enabled() {
         if tp == 4 {
             ((2 * total_layers + 3) * (((h * h) as u64) / 2 + 32 * 1024)).min(512 * MIB)
         } else {
@@ -525,4 +545,110 @@ fn estimate_moe_prepack_ws(
         need = need.max(w13.max(w2));
     }
     need
+}
+
+fn qwen4_plan_or_uniform(model_cfg: &ModelConfig, tp: usize) -> Option<onecat_weights::tp3_shard::TpPlan> {
+    if !matches!(model_cfg.family, ModelFamily::Qwen4Moe) {
+        return None;
+    }
+    onecat_weights::tp3_shard::TpPlan::new(
+        model_cfg.num_attention_heads,
+        model_cfg.num_key_value_heads,
+        model_cfg.moe_intermediate_size,
+        model_cfg.shared_expert_intermediate_size,
+        model_cfg.vocab_size,
+        model_cfg.linear_num_key_heads,
+        model_cfg.linear_num_value_heads,
+        tp,
+        16,
+    )
+    .ok()
+}
+
+/// Largest per-rank GDN (k, v) head counts — budget with the biggest rank.
+fn qwen4_gdn_locals_max(model_cfg: &ModelConfig, tp: usize) -> (usize, usize) {
+    if let Some(p) = qwen4_plan_or_uniform(model_cfg, tp) {
+        let k = p.gdn_k.iter().copied().max().unwrap_or(1);
+        let v = p.gdn_v.iter().copied().max().unwrap_or(1);
+        return (k, v);
+    }
+    (
+        model_cfg.linear_num_key_heads / tp.max(1),
+        model_cfg.linear_num_value_heads / tp.max(1),
+    )
+}
+
+fn qwen4_moe_inter_max(model_cfg: &ModelConfig, tp: usize) -> usize {
+    if let Some(p) = qwen4_plan_or_uniform(model_cfg, tp) {
+        return p.moe_inter.iter().copied().max().unwrap_or(1);
+    }
+    model_cfg.moe_intermediate_size / tp.max(1)
+}
+
+fn qwen4_attn_locals_max(model_cfg: &ModelConfig, tp: usize) -> (usize, usize) {
+    if let Some(p) = qwen4_plan_or_uniform(model_cfg, tp) {
+        let q = p.q_heads.iter().copied().max().unwrap_or(1);
+        let kv = p.kv_local.iter().copied().max().unwrap_or(1);
+        return (q, kv);
+    }
+    (
+        (model_cfg.num_attention_heads / tp.max(1)).max(1),
+        (model_cfg.num_key_value_heads / tp.max(1)).max(1),
+    )
+}
+
+fn qwen4_vocab_local_max(model_cfg: &ModelConfig, tp: usize) -> usize {
+    if let Some(p) = qwen4_plan_or_uniform(model_cfg, tp) {
+        return p.vocab.iter().copied().max().unwrap_or(1);
+    }
+    model_cfg.vocab_size / tp.max(1)
+}
+
+/// VRAM bytes released by `ONECAT_OFFLOAD_MOE_LAYERS`, estimated from the model geometry.
+///
+/// The loader (`onecat_weights::loader::load_rank`) measures the exact per-rank arena split;
+/// this is only the planner's pre-load estimate, so it uses the widest TP rank (the limiter)
+/// and the NVFP4 QPN2 tensor layout: 0.5 B/weight codes + 1/16 B/weight scales per 128-group,
+/// plus one fp32 per-expert global scale, for `w13` (`2*I x H`) and `w2` (`H x I`).
+/// The MTP drafter layer keeps its experts in fp16 (2 B/weight) and is counted separately.
+fn estimate_offload_moe_bytes(config: &EngineConfig, model_cfg: &ModelConfig) -> u64 {
+    let Ok(spec) = std::env::var("ONECAT_OFFLOAD_MOE_LAYERS") else {
+        return 0;
+    };
+    if spec.trim().is_empty() {
+        return 0;
+    }
+    let num_layers = model_cfg.num_hidden_layers.max(1);
+    let Ok(ids) = onecat_weights::loader::parse_offload_moe_layers(&spec, num_layers) else {
+        // A malformed spec is rejected later by the loader; never guess a budget here.
+        return 0;
+    };
+    let tp = config.tp_size.max(1);
+    let n_main = ids.iter().filter(|&&id| id < num_layers).count() as u64;
+    let n_mtp = (ids.len() as u64).saturating_sub(n_main);
+    // Vision tower (replicated, read only for image inputs): 333 `visual.*` tensors,
+    // 0.893 GB per rank, measured from the qwen4_35b_tp3x pack manifests.
+    const VISION_OFFLOAD_EST_BYTES: u64 = 893_000_000;
+    let n_vision = ids
+        .iter()
+        .filter(|&&id| id == onecat_weights::loader::VISION_LAYER_ID)
+        .count() as u64;
+    let hidden = model_cfg.hidden_size.max(1) as u64;
+    let num_experts = model_cfg.num_experts.max(1) as u64;
+    let moe_inter = model_cfg.moe_intermediate_size.max(1) as usize;
+    let widest = onecat_weights::tp3_shard::moe_inter_split(moe_inter, tp, 16)
+        .map(|w| w.into_iter().max().unwrap_or(0))
+        .unwrap_or_else(|_| moe_inter / tp)
+        .max(1) as u64;
+    let nvfp4_expert = (2 * widest) * (hidden / 2)
+        + (2 * widest) * (hidden / 16)
+        + 4
+        + hidden * (widest / 2)
+        + hidden * (widest / 16)
+        + 4;
+    let fp16_expert = (2 * widest) * hidden * 2 + hidden * widest * 2;
+    n_main
+        .saturating_mul(num_experts.saturating_mul(nvfp4_expert))
+        .saturating_add(n_mtp.saturating_mul(num_experts.saturating_mul(fp16_expert)))
+        .saturating_add(n_vision.min(1).saturating_mul(VISION_OFFLOAD_EST_BYTES))
 }

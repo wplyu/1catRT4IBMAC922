@@ -91,6 +91,13 @@ OnecatStatus onecat_pinned_ring_sync_all(OnecatPinnedRing ring);
 OnecatStatus onecat_pinned_alloc(void** out_ptr, size_t bytes);
 OnecatStatus onecat_pinned_free(void* ptr);
 
+// Zero-copy host-resident weight storage: page-locked AND device-mapped host
+// memory. `host_out` is the CPU address (valid for pread/memcpy on the host),
+// `dev_out` is the CUDA address kernels use to read the same bytes directly
+// (NVLink2/PCIe zero-copy). Used to keep MoE expert weights in node DRAM.
+OnecatStatus onecat_host_mapped_alloc(size_t bytes, void** host_out, void** dev_out);
+OnecatStatus onecat_host_mapped_free(void* host_ptr);
+
 // ---- Fixed-Bucket CUDA Graph Cache (<2s capture, zero TorchDynamo) ----
 OnecatStatus onecat_graph_cache_create(OnecatSession sess,
                                        OnecatGraphCache* out_cache);

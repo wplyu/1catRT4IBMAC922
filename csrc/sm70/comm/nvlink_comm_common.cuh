@@ -38,6 +38,14 @@ inline constexpr int32_t kTop1xMaxRows = 512;
 // C=32 M=48 FP32 = 960 KiB) with 16 MiB/GPU total staging VRAM and zero
 // __threadfence_system(). Fixed 80-CTA grid matches Volta's 80 SMs & mHC
 // Split-80 so standalone LL AR and fused LL AR+mHC share ll_ar_counter[0..79].
+// TP3 (W == 3) LL all-reduce opt-in: the W=3 mailbox costs ~26 MiB of unbudgeted VRAM
+// (ll_ar_buf = world_size*2 MiB x 2 slots + ll_ar_counter + top1x_buf per rank), which the
+// current 512k config cannot afford (16,097/16,384 MiB). Enable with ONECAT_COMM_LL_W3=1.
+inline bool ll_w3_enabled() {
+  const char* v = std::getenv("ONECAT_COMM_LL_W3");
+  return v != nullptr && v[0] == '1';
+}
+
 inline constexpr int32_t kLlArBlocks = 80;
 inline constexpr int32_t kLlArThreads = 256;
 inline constexpr size_t kLlArMaxBytes = 2048u * 1024u;
@@ -507,6 +515,27 @@ static __device__ __forceinline__ uint4 ll_ar_sum2(uint4 v0, uint4 v1) {
         __float_as_uint(__uint_as_float(v0.y) + __uint_as_float(v1.y)),
         __float_as_uint(__uint_as_float(v0.z) + __uint_as_float(v1.z)),
         __float_as_uint(__uint_as_float(v0.w) + __uint_as_float(v1.w)));
+  }
+}
+
+template <bool HALF>
+static __device__ __forceinline__ uint4 ll_ar_sum3(uint4 v0, uint4 v1, uint4 v2) {
+  if constexpr (HALF) {
+    float a0, a1, a2, a3, a4, a5, a6, a7;
+    unpack_u4_to_f8(v0, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v1, a0, a1, a2, a3, a4, a5, a6, a7);
+    add_u4_to_f8(v2, a0, a1, a2, a3, a4, a5, a6, a7);
+    return pack_f8_to_u4(a0, a1, a2, a3, a4, a5, a6, a7);
+  } else {
+    return make_uint4(
+        __float_as_uint(__uint_as_float(v0.x) + __uint_as_float(v1.x) +
+                        __uint_as_float(v2.x)),
+        __float_as_uint(__uint_as_float(v0.y) + __uint_as_float(v1.y) +
+                        __uint_as_float(v2.y)),
+        __float_as_uint(__uint_as_float(v0.z) + __uint_as_float(v1.z) +
+                        __uint_as_float(v2.z)),
+        __float_as_uint(__uint_as_float(v0.w) + __uint_as_float(v1.w) +
+                        __uint_as_float(v2.w)));
   }
 }
 

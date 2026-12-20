@@ -10,6 +10,7 @@ use crate::LinearWeight;
 use crate::blocks::VocabParallelEmbed;
 
 use super::types::{
+    MoeHostStage,
     HcWeights, MoeExpertFormat, MoeExpertsWeights, MoeOrDenseMlp, QsaIndexerWeights,
     Qwen4AttnBlock, Qwen4AttnWeights, Qwen4GdnBa, Qwen4GdnWeights, Qwen4Layer,
 };
@@ -55,6 +56,7 @@ pub(super) struct EmbedAndLmHead {
     pub(super) final_norm: DevicePtr,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_embed_and_lm_head(
     arena: &WeightArena,
     model_cfg: &ModelConfig,
@@ -62,14 +64,18 @@ pub(super) fn resolve_embed_and_lm_head(
     tp_size: usize,
     vocab_size: i32,
     use_hc: bool,
+    vocab_local: i32,
+    vocab_offset: i32,
 ) -> Result<EmbedAndLmHead> {
-    let vocab_embed = VocabParallelEmbed::resolve_from_arena(
+    let vocab_embed = VocabParallelEmbed::resolve_from_arena_uneven(
         arena,
         "embed_tokens.weight",
         vocab_size,
         model_cfg.hidden_size as i32,
         rank,
         tp_size,
+        vocab_local,
+        vocab_offset,
     )?;
     let embed_tokens = vocab_embed.weight_ptr();
     let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) = match arena
@@ -81,9 +87,17 @@ pub(super) fn resolve_embed_and_lm_head(
                 (DevicePtr::from_raw(p), vocab_size, 0, false)
             } else if n > 0 && n * (tp_size as i32) == vocab_size {
                 (DevicePtr::from_raw(p), n, (rank as i32) * n, true)
+            } else if n > 0 && n == vocab_local && vocab_local < vocab_size {
+                // Uneven vocab shard (TP3: 82774/82772/82772 with prefix offsets).
+                (
+                    DevicePtr::from_raw(p),
+                    vocab_local,
+                    vocab_offset,
+                    true,
+                )
             } else {
                 bail!(
-                    "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size}"
+                    "unexpected lm_head.weight dim0={n} for vocab_size={vocab_size} tp={tp_size} (expected local {vocab_local} @ offset {vocab_offset})"
                 );
             }
         }
@@ -202,6 +216,7 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
     let shared_down =
         LinearWeight::resolve_opt(arena, &format!("{mlp_prefix}.shared_expert.down_proj"));
 
+    let mut host_stage: Option<MoeHostStage> = None;
     let format = if let Some((w13_meta, w13_qw)) = arena.get_opt(&w13_qweight_key) {
         let (_, w2_qw) = arena.get(&format!("{mlp_prefix}.experts.w2.qweight"))?;
         let (s13_meta, w13_sc) = arena.get(&format!("{mlp_prefix}.experts.w13.scales"))?;
@@ -248,17 +263,32 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
             layout: w13_meta.layout,
         }
     } else if let Some((w13_meta, w13_c)) = arena.get_opt(&w13_packed_key) {
-        let (_, w13_s) = arena.get(&format!("{mlp_prefix}.experts.w13.weight_scale"))?;
+        let (w13s_meta, w13_s) =
+            arena.get(&format!("{mlp_prefix}.experts.w13.weight_scale"))?;
         let (w2_meta, w2_c) = arena.get(&format!("{mlp_prefix}.experts.w2.weight_packed"))?;
-        let (_, w2_s) = arena.get(&format!("{mlp_prefix}.experts.w2.weight_scale"))?;
-        let w13_gscales = arena
+        let (w2s_meta, w2_s) = arena.get(&format!("{mlp_prefix}.experts.w2.weight_scale"))?;
+        let w13_g = arena
             .get_opt(&format!("{mlp_prefix}.experts.w13.weight_scale_2"))
-            .or_else(|| arena.get_opt(&format!("{mlp_prefix}.experts.w13.weight_gscales")))
-            .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
-        let w2_gscales = arena
+            .or_else(|| arena.get_opt(&format!("{mlp_prefix}.experts.w13.weight_gscales")));
+        let w2_g = arena
             .get_opt(&format!("{mlp_prefix}.experts.w2.weight_scale_2"))
-            .or_else(|| arena.get_opt(&format!("{mlp_prefix}.experts.w2.weight_gscales")))
-            .map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
+            .or_else(|| arena.get_opt(&format!("{mlp_prefix}.experts.w2.weight_gscales")));
+        let w13_gscales = w13_g.map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
+        let w2_gscales = w2_g.map_or(DevicePtr::null(), |(_, p)| DevicePtr::from_raw(p));
+        // Host-resident shard (MoE offload): record tensor lengths so the prefill path can
+        // stage this layer into VRAM once per forward instead of per token tile.
+        host_stage = if arena.is_host_resident(w13_meta.offset as usize) {
+            Some(MoeHostStage {
+                w13_codes: w13_meta.nbytes as usize,
+                w13_scales: w13s_meta.nbytes as usize,
+                w13_gscales: w13_g.map_or(0, |(m, _)| m.nbytes as usize),
+                w2_codes: w2_meta.nbytes as usize,
+                w2_scales: w2s_meta.nbytes as usize,
+                w2_gscales: w2_g.map_or(0, |(m, _)| m.nbytes as usize),
+            })
+        } else {
+            None
+        };
         let layout = if w13_meta.layout == OnecatQuantLayout::ONECAT_LAYOUT_ROW_MAJOR {
             OnecatQuantLayout::ONECAT_LAYOUT_NVFP4_RAW
         } else {
@@ -357,6 +387,7 @@ pub(super) fn resolve_mlp_block(arena: &WeightArena, mlp_prefix: &str) -> Result
 
     Ok(MoeOrDenseMlp::Moe(Box::new(MoeExpertsWeights {
         gate,
+        host_stage,
         format,
         shared_gate,
         shared_gate_up,

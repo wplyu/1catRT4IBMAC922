@@ -251,8 +251,8 @@ pub fn pack_hf_safetensors_with_options(
     let pp_size = opts.pp_size;
     let prepack_qpn2 = opts.prepack_qpn2;
     let dedup_replicated = opts.dedup_replicated;
-    if !matches!(tp_size, 1 | 2 | 4 | 8) {
-        bail!("tp_size must be 1, 2, 4, or 8 (got {tp_size})");
+    if !matches!(tp_size, 1 | 2 | 3 | 4 | 8) {
+        bail!("tp_size must be 1, 2, 3, 4, or 8 (got {tp_size})");
     }
     let cfg_dir = if model_path.is_file() {
         model_path.parent().unwrap_or_else(|| Path::new("."))

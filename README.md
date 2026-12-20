@@ -1,359 +1,204 @@
-<pre align="center">
- ▄    ▄    ▄   ▄▄       ▄  ▄▄▄  ▄▄▄▄▄
-█▀█▄▄█▀█  ▀█  █▀ ▀ ▄▄  ▄█▄ █  █   █&#32;&#32;
-█  &gt;_  █   █  █    ▄▄█  █  █▀█    █&#32;&#32;
-▀▄▄▄▄▄▄▀  ▄█▄ ▀▄▄▀ █▄█  ▀▄ █ ▀▄   █&#32;&#32;
-</pre>
+# 1CatRT on IBM AC922 — Qwen4-35B-A3B-NVFP4 · TP3（v13）
 
-<h1 align="center">1CatRT</h1>
+> **本仓库是 [1CatRT](https://github.com/1CatAI/1CatRT) 的 AC922 分支**：`wplyu/1catRT4IBMAC922`，
+> 分支 `ac922-tp3-v13` = 上游 1CatRT 2.0.0（`fde0f25`）+ 一个合并后的 AC922 提交。
+> 从零复现读 **[MANUAL.md](MANUAL.md)**；直接用源码：
+> `git clone -b ac922-tp3-v13 https://github.com/wplyu/1catRT4IBMAC922.git`
+>
+> 上游 1CatRT 的原版 README（英文 / 中文）保留为
+> [README-UPSTREAM.md](README-UPSTREAM.md) 与 [README.zh-CN.md](README.zh-CN.md)。
 
-<p align="center"><strong>Make Volta Fast Again.</strong></p>
+**English (short)**: a [1CatRT](https://github.com/1CatAI/1CatRT) fork that serves
+`RadixArk/Qwen4-35B-A3B-NVFP4` on an **IBM AC922** (POWER9 + 3×V100-SXM2-16GB NVLink2) as a
+**512k-context, int8-KV, MTP-5** endpoint with **TP3 + DCP=3**: **521 tok/s** single-stream decode,
+**1,078 tok/s** aggregate (4 streams), **10,813 tok/s** prefill on a 48,210-token prompt,
+34,815 KV blocks (557,040 tokens), 40/40 MoE layers resident in VRAM. A second identical TP3
+instance on GPU3-5 + NUMA node8 fills all six V100s (two endpoints, 8 concurrent streams,
+<1% interference). Start with the runbook [`MANUAL.md`](MANUAL.md).
 
-<p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a></p>
+在 **IBM AC922（POWER9 + 3×V100-SXM2-16GB NVLink2，统一内存）** 上，用
+[1CatRT](https://github.com/1CatAI/1CatRT) 把 `RadixArk/Qwen4-35B-A3B-NVFP4` 部署为
+**512k 上下文 / int8 KV / MTP 5 步 / LAN 服务**的生产端点：**TP3 + DCP=3（KV 去复制）**，
+40/40 层 MoE 常驻显存，只有 `embed_tokens` 与 `vision` 在 host。
 
-<p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/version-v2.0.0-1a7f37?style=flat-square" alt="1CatRT · v2.0.0"></a>
-  <a href="https://1catai.com/results/2.0.0/"><img src="https://img.shields.io/badge/benchmarks-V100-9a4b00?style=flat-square" alt="V100 benchmarks"></a>
-  <img src="https://img.shields.io/badge/GPU-Tesla%20V100%20%7C%20SM70-3d6b0b?style=flat-square&logo=nvidia&logoColor=white" alt="Tesla V100 / SM70">
-  <img src="https://img.shields.io/badge/CUDA-12.8-3d6b0b?style=flat-square" alt="CUDA 12.8">
-  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-2024-b7410e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-0969da?style=flat-square" alt="Apache-2.0"></a>
-  <a href="https://github.com/1CatAI/1CatRT/stargazers"><img src="https://img.shields.io/github/stars/1CatAI/1CatRT?style=flat-square&logo=github" alt="GitHub stars"></a>
-</p>
+## 指标（同口径 `tools/bench.py`，三次独立重启中位）
 
-<p align="center">
-  <a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0"><img src="https://img.shields.io/badge/Release-GitHub-24292f?style=flat-square&logo=github&logoColor=white" alt="GitHub releases"></a>
-  <a href="#join-the-community"><img src="https://img.shields.io/badge/WeChat-YM__isi-087a51?style=flat-square&logo=wechat&logoColor=white" alt="WeChat community"></a>
-  <a href="https://discord.gg/JXg75npf3e"><img src="https://img.shields.io/badge/Discord-Join%20Community-4854c5?style=flat-square&logo=discord&logoColor=white" alt="Join the official Discord"></a>
-</p>
+| 指标 | 本版本 |
+|---|---|
+| 单流 decode（512k 档，MTP k=5） | **521 tok/s** |
+| 聚合 4 流 decode | **1,078 tok/s** |
+| prefill（48,210-token prompt） | **10,813 tok/s** |
+| KV 池 | **34,815 块 = 557,040 token**（支持 512k） |
+| MoE 常驻 VRAM | **40/40 层**（只有 `embed_tokens` 与 `vision` 在 host） |
+| greedy 正确性 | 4/6（`docs/greedy_reference.json`，与参考集一致） |
 
-<p align="center"><strong><a href="https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0">Download v2.0.0</a> · <a href="https://1catai.com/results/2.0.0/">Benchmarks</a> · <a href="https://1catai.com/results/2.0.0/#sec-start">Launch commands</a> · <a href="https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/report-2.0.0.html">Offline report</a></strong></p>
+**双实例跑满六卡**（GPU0-2+node0 `:18000` / GPU3-5+node8 `:18001`，配置完全相同）：
 
-**Run Qwen on four GPUs or serve DeepSeek from an 18U rack.**
+| 指标 | 实例 A | 实例 B |
+|---|---|---|
+| 单流 decode | 518 tok/s | 520 tok/s |
+| 聚合 4 流 | 1,065 tok/s | 1,083 tok/s |
+| prefill 48k | 10,584 tok/s | 10,708 tok/s |
+| 并发时 | −0.8% | −0.05% |
 
-1CatRT 2.0.0 (formerly 1Cat-vLLM) is an open-source inference engine for NVIDIA Tesla V100 (SM70). Its Rust 2024 runtime calls **2,127 CUDA kernels** compiled ahead of time for Volta. Inference runs without Python, PyTorch, vLLM or Triton JIT.
+⇒ 整机 **6 卡 / 2 端点 / 8 并发 / 1.11 M token KV**，互不干扰。
 
-| Server and VRAM | Measured performance |
-| --- | --- |
-| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 32 GB | **6.40 → 7.06 ms/round** for one stream<br>Qwen4-35B-A3B NVFP4 with DFlash2 as context grows from 8K to 512K. |
-| [Qwen on four GPUs](#qwen-on-four-gpus)<br>4 × 16 GB | **37.3% more KV capacity**<br>The Qwen4 ring buffer cuts draft KV memory per GPU by 91.6%. |
-| [DeepSeek rack](#deepseek-rack)<br>16 × 32 GB | **1,347.9 output tok/s** across 32 streams<br>DeepSeek-V4.1-Flash on four nodes in an 18U rack with a 512K context limit. |
+> 资源边界：单实例 = GPU **0,1,2** + node0 的 ~130 GB DRAM（上表所有数字都是这个口径）；
+> 第二实例用 GPU3-5 + node8（48.9 GB DRAM）。模型 `supports_pipeline_parallel = false`，
+> 且 GPU0-2 与 GPU3-5 之间是 SYS（无 NVLink）⇒ TP3 是这块机器可行的大并行度，**没有 TP4/TP6**。
 
-[Quick start](#quick-start) · [Hardware demos](#hardware-demos) · [Architecture](#architecture) · [GPU scaling](#gpu-scaling) · [Validation](#validation) · [Join the community](#join-the-community)
-
-## Quick start
-
-On **Ubuntu 22.04 or 24.04 (x86_64)**, install an NVIDIA driver compatible with CUDA 12. The default package includes the CUDA runtime. The installer verifies the archive with SHA-256.
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/1CatAI/1CatRT/main/tools/v2/install.sh | sudo bash -s -- --version 2.0.0
-onecat --version
-onecat doctor
-```
-
-With the weight cache warm, a fresh process was ready in **4.4–4.6 s** for Qwen2.5-7B on one GPU, **7.0 s** for Qwen3.8-27B on four and **9.3 s** for Qwen4-35B on four. Download the weights before first use and allow extra time for the initial pack.
-
-[Ubuntu .deb](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt_2.0.0_amd64.deb) · [Portable .tar.gz](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/1catrt-2.0.0-linux-x86_64-sm70.tar.gz) · [Checksums](https://github.com/1CatAI/1CatRT/releases/download/v2.0.0/SHA256SUMS) · [Multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md?plain=1#L109-L138)
-
-<details>
-<summary><strong>Start Qwen4 on four V100s and send a request</strong></summary>
-
-### Start Qwen
-
-`--model` expects a local Safetensors directory, GGUF file or pre-packed `.1cw` directory. Download the full [Qwen4-35B-A3B-NVFP4 checkpoint](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) locally and adjust the paths below. The first run creates a `.1cw` cache in `~/.cache/1cat/packs`. Allow **the source weight size plus 2 GiB** of free space on that disk.
-
-**4 × 16 GB · Use the built-in MTP predictor without separate draft weights**
+## 快速开始
 
 ```bash
-MODEL=/models/Qwen4-35B-A3B-NVFP4
-args=(--model "$MODEL" --tp 4 --kv-codec int8 --mtp-steps 4 --max-concurrency 2)
-onecat plan "${args[@]}" &&
-onecat serve "${args[@]}" --served-name qwen --host 127.0.0.1 --port 18000
-```
+# 0) 读说明书（先读这个，尤其 §2 前置 / §6 配置 / §11 容量边界）
+less MANUAL.md
 
-**4 × 32 GB or 4 × 16 GB · Use DFlash2** with the [draft checkpoint](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2). Choose one of the two launch configurations.
+# 1) 源码（本分支已经包含全部改动）
+git clone -b ac922-tp3-v13 https://github.com/wplyu/1catRT4IBMAC922.git src
+cd src                                   # 后文所有相对路径都从仓库根算起
 
-```bash
-MODEL=/models/Qwen4-35B-A3B-NVFP4
-DRAFT=/models/Qwen4-35B-A3B-DFlash2
-args=(--model "$MODEL" --tp 4 --kv-codec int8 --dflash2-dir "$DRAFT")
-onecat plan "${args[@]}" &&
-onecat serve "${args[@]}" --served-name qwen --host 127.0.0.1 --port 18000
-```
-
-### Send a message
-
-Open a second terminal on the same host. When the readiness endpoint returns `"ready": true`, send a request to the OpenAI-compatible endpoint.
-
-```bash
-curl -fsS http://127.0.0.1:18000/ready &&
-curl -fsS http://127.0.0.1:18000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "qwen",
-    "messages": [{"role": "user", "content": "Explain tensor parallelism in one sentence."}],
-    "max_tokens": 256
-  }'
-```
-
-</details>
-
-<details>
-<summary><strong>Non-root install, thin package, Docker and source builds</strong></summary>
-
-For a user install, replace `sudo bash -s -- --version 2.0.0` with `bash -s -- --version 2.0.0 --user` and add `~/.local/bin` to `PATH`. Use `--thin` only with a CUDA 12 runtime already installed. Install the downloaded Ubuntu package with `sudo apt install ./1catrt_2.0.0_amd64.deb`.
-
-**Docker** · Run from the v2.0.0 source root.
-
-```bash
-docker build -f docker/Dockerfile.v2 -t 1catrt:2.0.0 .
-docker run --gpus all --ipc=host -p 127.0.0.1:18000:18000 \
-  -v /models:/models:ro -v ~/.cache/1cat:/var/cache/onecat \
-  1catrt:2.0.0 serve --model /models/Qwen4-35B-A3B-NVFP4 --tp 4 --kv-codec int8
-```
-
-**Build from source** · Use CUDA Toolkit 12.8, CMake 3.20+, Ninja, GCC with C++20 and Rust 1.95.0.
-
-```bash
-git clone --depth 1 --branch v2.0.0 https://github.com/1CatAI/1CatRT.git
-cd 1CatRT
-
+# 2) 构建（Rust 与 SM70 C++ 动态库都要编，因为 csrc/ 也有改动）
+(cd crates && cargo build --release -j 32)   # 产物 crates/target/release/onecat（约 3 分 45 秒）
 cmake -S csrc/sm70 -B build/cpp -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70
-cmake --build build/cpp -j 8
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=70   # ppc64le 上需 gcc-toolset-13
+cmake --build build/cpp -j 16                # 产物 build/cpp/lib1cat_sm70.so（约 90 秒）
 
-export ONECAT_SM70_LIB_DIR="$PWD/build/cpp"
-cargo build --manifest-path crates/Cargo.toml --release --locked --bin onecat
-export PATH="$PWD/crates/target/release:$PATH"
-onecat doctor
+# 3) 权重 → TP3 pack（一次性，约 11 分钟 / 26.5 GB；路径按你的机器改，见 MANUAL §2.3/§5）
+#    onecat 就是上一步的 crates/target/release/onecat
+crates/target/release/onecat pack --model ~/q4/model --out ~/packs/qwen4_35b_tp3x --tp 3
+
+# 4) 装 systemd 单元与 wrapper（wrapper 里的 pack/日志路径要按你的机器改）
+sudo install -m 0755 deploy/qwen4-tp3-run.sh         /usr/local/bin/qwen4-tp3-run.sh
+sudo install -m 0644 deploy/onecat-qwen4-tp3.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable onecat-qwen4-tp3
+
+# 5) 起服务（AC922 必须走零显存重启：停服后显存残 ~460 MiB，要轮询归零再起）
+sudo sh -c 'echo <your-sudo-pw> > /tmp/.pw' && chmod 600 /tmp/.pw      # 或你惯用的 sudo 方式
+ONECAT_SUDO_PW_FILE=/tmp/.pw bash deploy/qwen4-tp3-restart.sh restart
+
+# 6) 验收（三步都必须过，见 MANUAL §8）
+python3 tools/verify.py                                     # health status ok + 真实请求
+python3 tools/greedy_ref.py /tmp/g.json --compare docs/greedy_reference.json   # 期望 4/6
+python3 tools/bench.py                                      # 期望 521 / 1078 / 10813
 ```
 
-</details>
+> 前提：3 张 V100 + `numactl` 绑 GPU0-2 所在的 NUMA 节点（`--cpunodebind=0 --membind=0`）、
+> CUDA 12.4 驱动、`ONECAT_SM70_LIB_DIR` 指向 `build/cpp`。全部细节与阈值在 `MANUAL.md`。
 
-The gateway supports OpenAI Chat Completions and Responses, Anthropic Messages, tool calling, MCP, LoRA adapters and Prometheus metrics at `/metrics`. Clients include Claude Code, Cursor and Open WebUI. Point OpenAI-compatible clients at `http://127.0.0.1:18000/v1` for the example above.
+### 想跑满六卡？（第二个 TP3 实例: GPU3-5 + node8, :18001）
 
-## Hardware demos
-
-<table>
-<tr>
-<td width="50%" align="center" valign="top">
-<a href="https://www.bilibili.com/video/BV1J4khz5EQd/"><img src="docs/assets/demo/bilibili-BV1J4khz5EQd-s4n-qwen4.jpg" alt="1Cat S4N · Qwen4 on four V100s" width="100%"></a><br>
-<b>1Cat S4N · Qwen4 on four V100s</b><br>
-<sub><a href="https://www.bilibili.com/video/BV1J4khz5EQd/">▶ Bilibili · 3:01</a></sub>
-</td>
-<td width="50%" align="center" valign="top">
-<a href="https://www.bilibili.com/video/BV1yQk4z6Evw/"><img src="docs/assets/demo/bilibili-BV1yQk4z6Evw-qwen4-day0.jpg" alt="Qwen4 launch demo · Concurrent coding agents" width="100%"></a><br>
-<b>Qwen4 launch demo · Concurrent coding agents</b><br>
-<sub><a href="https://www.bilibili.com/video/BV1yQk4z6Evw/">▶ Bilibili · 5:41</a></sub>
-</td>
-</tr>
-</table>
-
-These videos show earlier builds. See the [V2 benchmarks](#qwen-on-four-gpus) for the test configurations and measured throughput.
-
-## Architecture
-
-**Rust batches work and reuses state. CUDA runs the model on V100.** The `onecat` executable and `lib1cat_sm70.so` share C ABI `20302`. Upgrade them together. All **2,127 SM70 kernels** passed [`onecat audit-ptx --strict`](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) with `max_lmem = 0 B`.
-
-[![1CatRT architecture. Ten Rust crates connect through the C ABI to the native SM70 backend. Five stages trace a request from the gateway to a streamed response.](docs/assets/1catrt-architecture.en.png)](docs/assets/1catrt-architecture.en.png)
-
-- **Four GPUs** split each layer across the node. NVLink combines the results. A [2,048-token ring](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-models/src/qwen4_moe/buffers.rs#L530-L557) reuses slots for the DFlash2 draft model while the main model retains its full context.
-- **Four nodes** each own a range of DeepSeek layers. The first pipeline stage synchronizes block allocation, prefix hits and evictions. The other stages can reuse local state when a conversation resumes.
-- **Separate prefill and decode clusters** let long documents enter one pool while another keeps generating. The [PD router](https://github.com/1CatAI/1CatRT/pull/1923) supports 1P1D and mPnD over 16 InfiniBand RDMA channels. Both sides recorded prefix hit rates above 95%. Skipping redundant state snapshots freed about 3 GiB per decode GPU.
-
-<details>
-<summary><strong>Expand the architecture notes and source links for Rust, the C ABI and CUDA</strong></summary>
-
-**Rust 2024 · 10 crates · 6 model families · native SM70 backend**
-
-```text
-Startup   onecat-cli → onecat-plan / onecat-weights → onecat-engine
-Request   onecat-serve → onecat-engine ↔ onecat-kv
-Forward   onecat-engine → onecat-models → onecat-ops
-GPU call  onecat-ops → onecat-sys → C ABI → lib1cat_sm70.so
+```bash
+sudo install -m 0755 deploy/qwen4-tp3b-run.sh         /usr/local/bin/qwen4-tp3b-run.sh
+sudo install -m 0644 deploy/onecat-qwen4-tp3b.service /etc/systemd/system/ && sudo systemctl daemon-reload
+sudo install -m 0755 deploy/warm-pack.sh deploy/dual-check.sh /usr/local/bin/
+bash deploy/warm-pack.sh                  # ① 预热 26.5 GB（~5 分钟，机械盘是瓶颈）
+sudo systemctl start onecat-qwen4-tp3b    # ② 热缓存下 11 s 就 /ready=200（A 不用重启）
+bash deploy/dual-check.sh                 # ③ 体检：两个端点 + 6 卡显存 + node0/node8
 ```
 
-Startup prepares the execution plan and weights. The arrows show runtime data flow. The table groups the crates by responsibility.
+完整方案（拓扑、启动顺序、验收、负载分配、资源边界、故障回滚）见 `MANUAL.md` §16。
 
-| Role | Rust crate | Responsibility |
-| --- | --- | --- |
-| Gateway | [`onecat-serve`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-serve) | Parses OpenAI and Anthropic requests, applies templates and passes LoRA IDs and structured output constraints. |
-| CLI | [`onecat-cli`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-cli) | Provides one command for diagnostics, memory planning, serving and benchmarking. |
-| Scheduling | [`onecat-engine`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-engine) | Reserves KV headroom, chunks long prompts and coordinates continuous batching, sampling and multi-node execution. |
-| Models | [`onecat-models`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-models) | Implements model families through `ModelRunner`, sharing graph execution, MoE routing and speculative verification. |
-| State | [`onecat-kv`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-kv) | Matches reusable KV blocks and hybrid state by prefix. Host RAM can serve as a second cache tier. |
-| Multimodal | [`onecat-vision`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-vision) | Processes images, video frames and audio features. Produces visual embeddings and position IDs for supported models. |
-| Planning | [`onecat-plan`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-plan) | Budgets weights, workspace, KV cache and concurrency for the model, device topology and available memory. |
-| Weights | [`onecat-weights`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-weights) | Packs supported Safetensors and GGUF weights for a specific execution plan and reuses matching packs. |
-| Operators | [`onecat-ops`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-ops) | Wraps GPU operations in typed tensor, device buffer and stream APIs so model code avoids raw pointers. |
-| Bindings | [`onecat-sys`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-sys) | Centralizes native function declarations, struct layouts and ABI checks. |
+## 仓库结构（AC922 新增部分）
 
-**Shared model components** · `qwen4_moe`, `qwen35_dense`, `deepseek_v41`, `gemma4`, `llama_qwen` and `inkling2` reuse [common blocks](https://github.com/1CatAI/1CatRT/tree/v2.0.0/crates/onecat-models/src/blocks). Qwen4 combines GDN linear attention and QSA sparse attention. DeepSeek implements MLA and expert routing. The scheduler drives each family through `ModelRunner`.
+| 路径 | 说明 |
+|---|---|
+| **`MANUAL.md`** | **部署说明书（主文档）**：前置、构建、配置、安装、验收、基线、调优、边界、故障、安全、双实例 |
+| `deploy/qwen4-tp3-run.sh` + `onecat-qwen4-tp3.service` | 生产 wrapper（参数显式化，可选 API key）与 systemd unit |
+| `deploy/qwen4-tp3-restart.sh` | **零显存重启协议**（`ONECAT_SUFFIX=b` 管理第二个实例） |
+| `deploy/qwen4-tp3b-run.sh` + `onecat-qwen4-tp3b.service` | 第二个实例：GPU3-5 + node8，端口 18001 |
+| `deploy/warm-pack.sh` | 顺序预热 pack 到页缓存（机械盘 84-89 MB/s ⇒ 26.5 GB ~5 分钟；预热后启动 11 s） |
+| `deploy/dual-check.sh` | 双实例一屏体检（health/KV、6 卡显存、两个 NUMA 节点、systemd） |
+| `deploy/env-presets.md` | 档位/回滚用的 env 组合表 |
+| `tools/bench.py` | 吞吐测量：single / agg4 / prefill |
+| `tools/verify.py` | 三步验收（health 字段 + 真实请求） |
+| `tools/greedy_ref.py` | greedy 参考集采集/比对（正确性门） |
+| `tools/prof_req.py` / `prof_parse.py` | prefill 归因：发长请求 + 按 rank 汇总子相 |
+| `tools/ab_compare.py` / `ab_concurrent.py` | 双实例 A/B 吞吐对比 / 并发干扰测试 |
+| `docs/MEASUREMENTS.md` | 全部实测数据与方差（含双实例与页缓存） |
+| `docs/TROUBLESHOOTING.md` | 故障与踩坑详解 |
+| `docs/greedy_reference.json` | greedy 参考集（6 条 prompt 的 sha） |
 
-**Rust and CUDA** · The crate dependency graph is acyclic. Only `onecat-ops` depends directly on `onecat-sys`. At startup the executable checks the library ABI version against the version expected by the [C headers](https://github.com/1CatAI/1CatRT/blob/v2.0.0/csrc/sm70/include/onecat/types.h#L15) and [Rust bindings](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-sys/src/ffi.rs#L8). A mismatch stops startup before weight loading.
+引擎侧的改动在同一个提交里，`git diff fde0f25..HEAD --stat` 可看全貌
+（DCP=3 KV 去复制、`WORLD_SIZE==3` 的 1-RTT all-reduce、`embed_tokens` 挪 host、
+MoE/vision host offload + staging 重叠、`--prefill-chunk 4096`、per-rank 子相 profiler 等）。
 
-| `csrc/sm70/` | Responsibility |
-| --- | --- |
-| [`kernels/`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/csrc/sm70/kernels) | **SM70 kernels** · Matrix multiplication, attention, MoE, quantization and normalization, state space models, speculative decoding, vision and shared utilities. |
-| [`comm/`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/csrc/sm70/comm) | **Communication** · NVLink for local reductions and peer transfers, NCCL over InfiniBand for inter-node activations. |
-| [`runtime/`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/csrc/sm70/runtime) | **Runtime** · Device sessions, VRAM pools, pinned memory and CUDA Graph caches for repeat execution. |
-| [`tests/`](https://github.com/1CatAI/1CatRT/tree/v2.0.0/csrc/sm70/tests) | **Validation** · Nine CTest targets covering ABI layout, communication, quantization, model kernels, vision and prefix numerics. |
+## 这套配置为什么是这样（一句话版）
 
-SM70 kernels compile ahead of time. V100 handles low-precision weights with software decoding where needed. The [FP8 path](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-plan/src/backend.rs#L134-L142) uses emulation on Volta and does not require native FP8 Tensor Cores.
+**这台机器的瓶颈是显存，其余都是显存的函数。**
 
-[Release source 6a24bfa](https://github.com/1CatAI/1CatRT/tree/v2.0.0) · 472 Rust files contain 263,548 lines. SM70 `.cu`, `.cuh` and `.h` files contain 141,794 lines. Including C++ brings the native total to 148,646 lines across 165 files. Physical lines include tests, comments and blank lines.
+1. **DCP=3 把三卡全复制的 KV 变成三分片** → 省 2/3 KV（≈4 GB）→ 40 层 MoE 全部常驻 VRAM；
+2. 腾出的显存先开**低延迟集合通信**（`ONECAT_COMM_LL_W3=1` 的 1-RTT all-reduce），
+   再把 `embed_tokens` 挪 host（带 host-replicated 前缀广播修复）；
+3. prefill 的每-forward 固定开销（80 次 all-reduce、80 次 HC 混流、小 M GEMM）用
+   **`--prefill-chunk 4096`** 一次性摊薄；
+4. 归因靠 **per-rank 子相 profiler** —— 同一份数据必须按 rank 分开看，
+   否则会把"等最慢 rank 的锁步等待"误判成"通信慢"。
 
-[SM70 kernel measurements](https://1catai.com/results/2.0.0/#sec-klab) · HMMA884 cut GDN chunked prefill from 12.56 to 0.98 ms, a 12.83× speedup for this operator.
+## 相对上游 1CatRT 的引擎改动（TP3 + DCP=3 KV 去复制）
 
-### From request to response
+> 上游 2.0.0（`fde0f25`）**本来就有 DCP**：dcp=2 走 `pair_exchange`、dcp>2 走等长
+> `all_gather`、`kv_arena` 按**整块**分片（`phys_total_blocks=(usable-1-rank)/dcp+1`，
+> 并不要求 `block_size` 被 `dcp_size` 整除）、FP32 LSE combine 数值精确。
+> **本分支加的是"让 dcp=3 在 TP3 不均 q head（[6,6,4]）下真正跑起来"的那几层**；
+> 引擎侧全部改动 = `git diff fde0f25..HEAD -- crates csrc`（73 文件，`blocks/dcp.rs` +260 行最大头）。
+> 以下不含 TP3 非对称切分本体（`tp3_geom`/`tp3_shard`、q heads [6,6,4]、moe_inter
+> [192,160,160]、vocab 切分、32 对齐 MoE 分片、pack 侧 kv 组优先重排）。
 
-1. **Parse** · The gateway applies the chat template, tokenizes the prompt and prepares any multimodal inputs, grammar constraints and adapter IDs.
-2. **Schedule** · The scheduler matches the longest reusable prefix, allocates KV blocks and reserves headroom for active decoders. It splits long uncached inputs into chunks.
-3. **Distribute** · The engine forms batches. A single node splits tensors across its GPUs. A rack passes microbatches through successive pipeline stages.
-4. **Execute** · Rust wrappers call SM70 kernels through the C ABI. Matching shapes can replay CUDA Graphs to reduce CPU launch overhead.
-5. **Verify and stream** · With speculative decoding enabled, the target model verifies draft tokens. The engine commits accepted tokens and updates the cache. The gateway streams the response.
+**1. DCP 内核：放开非 2 的幂 `dcp_size`**
 
-The [scheduler](https://github.com/1CatAI/1CatRT/blob/v2.0.0/crates/onecat-engine/src/scheduler/policy.rs#L242-L269) alternates prefill and decode according to phase budgets. UnifiedRadixCache and 2,048 prefix state slots preserve reusable state across turns. The [1CPD binary format](https://github.com/1CatAI/1CatRT/pull/1927) reduced multimodal request payloads by a factor of more than 3.5 in the reported test.
+- 上游全链路只用 `dcp_mask=dcp_size-1` + `dcp_shift` 的 2 的幂位运算，`dcp.rs` 的
+  alloc 闸门直接拒绝非幂。本分支在 6 处内核加**取模/除法路径**（`dcp_hmma_common.cuh`
+  的 `dcp_filter_block`、`dcp_paged_attn`、`dcp_sparse_hmma`、`dcp_token_sparse_mqa`、
+  `dcp_lse_combine`、`dsa_indexer_prep`），用 `dcp_shift_code()` 返回 -1 作哨兵区分；
+  **pow2 快路一行未动**；`ONECAT_DCP_NONPOW2=1` 门控（生产 wrapper 已开）。
+- `plan.rs` 新分支：tp 不是 kv heads 的倍数 ⇒ `dcp = tp`。
+- 新增 ctest `test_dcp_block_map`：dcp 2/3/4/5/8 × 全 rank × 39 块对显式取模参考，
+  验证 dcp=3 的块所有权 **exactly-once**。
 
-</details>
+**2. DCP 算法：不均 q head 的补齐与查表头映射**
 
-## Qwen on four GPUs
+- 上游 `all_gather` 要求各 rank 发**等长** q head；TP3 本地 6/6/4 不等长 ⇒ 原版跑不了。
+- **`hq_pad=6` 补齐**：rank2 补 2 个哑 q head（算出的 O 丢弃），(O, LSE) all-gather
+  走定长 padded 槽位，不动通信原语。
+- **头映射从算式推改成查表** `q_slot_to_global[18]`（小常量缓冲，与 `d_mapped_slots`
+  同法上传）。必须查表：各 rank 的本地 q head 已被 kv 组优先重排（非连续区间），
+  算式映射会算错 kv head。kernel 内 `gq=map[slot]; if(gq<0) skip; kvh=gq/(16/2)`
+  （16q/2kv，GQA 比 8）。
+- DCP 描述符扩展 `q_heads_per_rank_padded` / `q_head_map` / `global_q_heads` /
+  `global_kv_heads`（校验传**全局** kv heads 而非 local）；`dcp_lse_combine.cu`
+  新增 padded 槽位的 LSE combine。验收门：与 dcp=1 **逐 token 一致**（greedy 参考集）。
 
-### 4 × V100 32 GB · TP4
+**3. 预算 / arena 配套修正**
 
-With Qwen4-35B-A3B NVFP4 and DFlash2, increasing context from 8K to 512K added **0.66 ms per decode round**. In a separate [Rust code generation task](https://1catai.com/results/2.0.0/#sec-agents), the FP8 model generated 192 tokens in 289 ms end to end (**664 tok/s**).
+- `buffers.rs`：`idx_per_block` 也要 `/dcp_div` —— dsa indexer 的 k 缓存同样按块分片，
+  不除 = 多预留 3×（≈0.22 GB 白占）。
+- `dcp.rs` alloc 闸门：`!is_power_of_two()` → `dcp_size>=2 && tp%dcp_size==0`。
 
-| Model and context | Decode<br>ms/round ↓ | Cold prefill<br>input tok/s ↑ |
-| --- | ---: | ---: |
-| **Qwen4-35B-A3B NVFP4**<br>DF7 · 8K → 512K | **6.40 → 7.06** | **18,812 → 15,608** |
-| **Qwen4-35B-A3B FP8**<br>DF7 · 8K → 512K | 7.00 → 7.55 | 18,250 → 15,885 |
-| **Qwen3.8-27B QUASAR NVFP4**<br>MTP4 · 1K → 256K | 9.37 → 14.70 | 2,870 → 2,672 |
-| **Flash-Next NVFP4**<br>DF7 · 128K → 256K | 12.01 → 12.08 | 10,117 → 9,738 |
+**4. 收益链**
 
-The [release report](https://1catai.com/results/2.0.0/#sec-v2v1) shows single-stream decode time and cold input throughput at the two context lengths in each row. DF7 uses DFlash2 with seven draft tokens. MTP4 uses the model’s built-in predictor. A speculative round can emit multiple tokens, so its duration alone cannot predict output tok/s.
+KV 原本 3 卡全复制 **6.19 GB/卡** → DCP=3 后每 rank 只存 1/3 块 ≈**2.06 GB/卡**
+⇒ 每卡释放 **~4.1 GB** ⇒ MoE offload 从 26 层降到 2 层（**40/40 全常驻**）
+⇒ 该层改动单独实测：单流 decode **+73%**、agg4 **+29%**、prefill **+48–53%**
+（同口径 bench 中位）；VRAM/GPU 16.10/16.08/16.08 → 15.96/14.64/14.56 GB。
 
-**v1.6.1 to v2.0.0** · With MTP4, Qwen3.8-27B at 1K went from 12.42 to **9.37 ms/round** (−24.6%). With MTP5, Flash-Next at 256K went from 16.36 to **12.80 ms/round** (−21.8%).
+> 一句话：**分片机制是上游的；"dcp=3 + 不均 q head 补齐 + 预算修正"是本分支的。**
+> 全部实测数字与方差见 `docs/MEASUREMENTS.md`；相关故障与判坑见 `docs/TROUBLESHOOTING.md`。
 
-**Capacity and concurrency** · Qwen4 NVFP4 with INT8 KV holds **3.87M tokens** across requests. At 8K, 16 and 32 streams took 31.28 and 47.48 ms/round. The [TQ4-NC test](https://github.com/1CatAI/1CatRT/pull/1908) increased usable KV blocks over INT8 by **30.8%** on NVLink at 32 streams and **65.3%** on simulated PCIe at eight streams with the sliding ring.
+## 已知边界（改参数前必看）
 
-### 4 × V100 16 GB · TP4
+- `--gpu-memory-util` 上限 **0.90**（默认值，再高启动 OOM）；
+- `--prefill-chunk` 上限 **4096**（8192 启动期 OOM）；
+- **GPU0 余量仅 ~360 MB**，任何新增 VRAM 占用都要塞进这 360 MB；
+- 端点默认 **未启用 API key**（监听 0.0.0.0，同网段可调用）；启用方法见 `MANUAL.md` §14；
+- 冷启动受 5400rpm 机械盘限制（顺序读 84-89 MB/s ⇒ 26.5 GB ≈ 5 分钟），
+  先 `deploy/warm-pack.sh` 预热，之后启动只需 11 s；
+- 不均 TP3 分片使 rank0 的 `moe_inter=192`（rank1/2 为 160），这是结构性代价；
+- pack 与 `tp_size=3` 及引擎 pack 格式绑定：**改并行度 / 更新权重 / 升级引擎 / pack 损坏**
+  都要重打（`onecat pack`，约 11 分钟；建议打到新目录再切 `--pack-dir`，见 `MANUAL.md` §5）。
 
-The [DFlash2 ring test](https://github.com/1CatAI/1CatRT/pull/1900) cut draft KV from **1,156.6 to 96.9 MiB per GPU** (−91.6%). Total capacity rose from 918,768 to 1,261,376 tokens, enough for **two 512K contexts**.
+## 许可与来源
 
-<details>
-<summary><strong>Community tests on earlier V2 builds · 4 × 16 GB and 4 × 32 GB</strong></summary>
-
-### 4 × 32 GB · Code generation and concurrent requests
-
-| Streams | 1 | 4 | 8 |
-| --- | ---: | ---: | ---: |
-| Code | **739** | **1,426** | **1,869** |
-| File rewrite | 882 | 1,694 | 2,300 |
-| Prose | 378 | 908 | 1,318 |
-| Long-input prose | 355 | 861 | 1,238 |
-
-Output tok/s, aggregated across concurrent streams. The [community baseline in #1911](https://github.com/1CatAI/1CatRT/pull/1911) used development build `9c1e46a`, Qwen4-35B-A3B NVFP4, NVLink, DFlash2 and FP16 KV. Greedy decode covers only the time when all streams were generating, excluding queueing and prefill.
-
-### 4 × 16 GB · Long documents and concurrent chat
-
-This configuration uses native MTP-4 and INT8 KV without a separate draft model.
-
-| Workload | V2 client measurements |
-| --- | --- |
-| Short-context writing, 2,048 output tokens | **286–315 tok/s** |
-| Two streams of 2,048 output tokens each, overlapping for 3.55 seconds | **About 280–300 tok/s per stream** |
-| Cold 32K / 120K prompts | **2.2 / 8.4 seconds** to first token |
-
-[Community issue #1903](https://github.com/1CatAI/1CatRT/issues/1903) and its [two-stream follow-up](https://github.com/1CatAI/1CatRT/issues/1903#issuecomment-7793519821) used four V100-SXM2 GPUs with full-mesh NVLink. The 16 GB and 32 GB configurations used different tasks and decoding methods, so their results are not directly comparable.
-
-</details>
-
-## DeepSeek rack
-
-**DeepSeek-V4.1-Flash · 16 × V100-SXM2 32 GB · PP4 × TP4 × DCP4**
-
-<p align="center">
-  <a href="https://www.bilibili.com/video/BV1btkrzWE1h/"><img src="docs/assets/demo/deepseek-v41-rack-18u-4n.jpg" alt="18U DeepSeek rack · Four Dell C4140 nodes and 16 V100 GPUs" width="720"></a><br>
-  <sub><a href="https://www.bilibili.com/video/BV1btkrzWE1h/">▶ 18U DeepSeek rack · Four Dell C4140 nodes and 16 V100 GPUs · 1:02</a></sub>
-</p>
-
-The [18U reference rack](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L127-L133) connects four Dell PowerEdge C4140 nodes over 56 Gb/s InfiniBand. Each node uses four GPUs. The 512K configuration provides an INT8 MLA cache for **17.06M tokens** across requests.
-
-| Workload | Test conditions | Result |
-| --- | --- | --- |
-| [Single-stream decode](https://github.com/1CatAI/1CatRT/pull/1875) | 128K limit, fixed K=5 | **22.85 ms/round** |
-| [32 streams](https://github.com/1CatAI/1CatRT/pull/1875) | 512K limit, dynamic DSpark-5 | **1,347.9 output tok/s** total, 48.99 ms/round |
-| [Cold prefill](https://github.com/1CatAI/1CatRT/pull/1875) | 8 × 16K prompts, no cache hits | **13,194 input tok/s** total |
-| [Default decode](https://github.com/1CatAI/1CatRT/pull/1921) | DSpark-5, defaults | **83.4 tok/s** for one stream, **558.5 tok/s** across eight |
-| [Resume chat](https://github.com/1CatAI/1CatRT/pull/1915) | 148,720 of 148,743 tokens cached after 84 other requests | Time to first token fell from **19.24 s to 0.44 s** (43.7×) |
-
-The 512K figure is the configured context limit. The default decode test used `temperature=1.0` and `top_p=1.0`. Prompt lengths and sampling differ across tests. A [separate run after 100 requests](https://github.com/1CatAI/1CatRT/pull/1918) measured a 99.98% hit rate and 0.569 s to first token.
-
-**Long prompts can share the GPU with active streams.** The scheduler splits incoming prompts into chunks. In a [300K cold prefill test](https://github.com/1CatAI/1CatRT/pull/1915) with eight active streams, the longest gap between output tokens fell from 60.5 s to **4.05 s**. Monitor queueing and token intervals via `/v1/1cat/status` and `/metrics`.
-
-For [multi-node deployment](https://github.com/1CatAI/1CatRT/blob/v2.0.0/docs/sm70_deployment_guide.md?plain=1#L109-L138), install `libnccl.so.2` on every node and prepare the Engram files and DSpark-5 weights. Separate prefill and decode clusters also require NCCL.
-
-## GPU scaling
-
-[Single-GPU results](https://1catai.com/results/2.0.0/#sec-512k) on a **32 GB V100** with the weight cache ready.
-
-| Model and format | Startup | Single-stream output |
-| --- | ---: | ---: |
-| Qwen2.5-7B AWQ INT4 | 4.6 s | 378.5 tok/s |
-| Qwen2.5-7B GPTQ INT4 | 4.4 s | 374.8 tok/s |
-| Qwen2.5-7B GGUF Q4_K_M | 4.5 s | 179.1 tok/s |
-| Qwen2.5-VL-3B | 4.9 s | 418.9 tok/s |
-
-**Two GPUs** · The release report lists **104.2 tok/s** for Inkling-2 with TP2. A [preliminary Qwen4-35B-A3B FP8 run](https://github.com/1CatAI/1CatRT/issues/1879#issuecomment-7773593557) reached about **262 tok/s** on two 32 GB PCIe V100s. It used modified communication code and a short prompt.
-
-<details>
-<summary><strong>Historical Qwen4 comparison on one, two and four GPUs · 1Cat-vLLM v1.6.0</strong></summary>
-
-**Historical benchmark · 1Cat-vLLM v1.6.0**. This comparison used Qwen4-35B-A3B-NVFP4, MTP-4 and V100-SXM2 32 GB GPUs throughout.
-
-| GPUs | Single-stream decode | 8K real-text prefill | Decode speedup |
-| --- | ---: | ---: | ---: |
-| 1 | 98.4 tok/s | 6,790 tok/s | 1.00× |
-| 2 | 159.7 tok/s | 11,611 tok/s | 1.62× |
-| **4** | **314.9 tok/s** | **20,662 tok/s** | **3.20×** |
-
-The [TP1 / TP2 / TP4 comparison](https://github.com/1CatAI/1CatRT/blob/89191659dc4181f36461dd80dd1db71ca9bf672e/README.zh-CN.md?plain=1#L220-L230) used the legacy Python engine. These numbers only compare GPU counts within that version.
-
-</details>
-
-## Validation
-
-- [Model agreement](https://1catai.com/results/2.0.0/#sec-agents) · Qwen3.8-27B NVFP4 and FP8 each matched the top token from the vLLM reference on **141/141** checks. On 161 MultiPL-E problems, 1CatRT passed **147** at both one and four streams. The reference passed 146 and 147 respectively.
-- [DeepSeek](https://github.com/1CatAI/1CatRT/pull/1875) · **576/576** concurrent tool calls passed. In [282K and 378K code reviews](https://github.com/1CatAI/1CatRT/pull/1921), both runs recovered all planted targets and finished without repetition loops.
-- [Release checks](https://github.com/1CatAI/1CatRT/releases/tag/v2.0.0) · 54 QA rounds recorded no P0 incidents. All nine SM70 CTest targets passed on Ubuntu 24.04. The 22.04 container checks covered package installation and dynamic dependencies.
-
-## Join the community
-
-Scan the WeChat code or [join the 1CatAI Discord](https://discord.gg/JXg75npf3e) to discuss V100 setups and model support. If the WeChat code expires, add `YM_isi` and mention **1CatRT** for a new invite.
-
-<table align="center">
-<tr>
-<td align="center" width="50%" valign="top">
-<b>1CatRT WeChat group 10</b><br>
-<a href="docs/assets/wechat-group-qr-10-20261218.jpg"><img src="docs/assets/wechat-group-qr-10-20261218.jpg" alt="WeChat QR code for 1CatRT group 10" width="206"></a><br>
-<sub>Scan before 25 December 2026</sub>
-</td>
-<td align="center" width="50%" valign="top">
-<b>1CatAI Discord</b><br>
-<a href="https://discord.gg/JXg75npf3e"><img src="docs/assets/discord-community-qr.jpg" alt="1CatAI Discord QR" width="304"></a><br>
-<sub><a href="https://discord.gg/JXg75npf3e">Join Discord via the permanent invite</a></sub>
-</td>
-</tr>
-</table>
-
-### Community
-
-For four-GPU servers and DeepSeek racks, share your model, typical context length and expected concurrency. For business inquiries, contact **一猫issy**.
-
-The Python engine remains available on [release/v1.6](https://github.com/1CatAI/1CatRT/tree/release/v1.6) and as [v1.6.1](https://github.com/1CatAI/1CatRT/releases/tag/v1.6.1). The 1Cat Studio integration for V2 will ship separately.
-
-Thanks to [@yangzhuxinyzx](https://github.com/yangzhuxinyzx), [@TCat2003](https://github.com/TCat2003), [@kabishou11](https://github.com/kabishou11), [@youyoulyz](https://github.com/youyoulyz), [@Jozkah](https://github.com/Jozkah) and everyone who tested the release and reported issues.
-
-[Model validation](RELEASE.md#verification-status-matrix) · [Deployment guide](docs/sm70_deployment_guide.md) · [Architecture](docs/design/v2-codebase-guide-and-roadmap.md) · [Changelog](CHANGELOG.md)
-
-[Discord](https://discord.gg/JXg75npf3e) · [GitHub Issues](https://github.com/1CatAI/1CatRT/issues) · [Contributing](https://github.com/1CatAI/1CatRT/blob/main/CONTRIBUTING.md) · [Apache 2.0](https://github.com/1CatAI/1CatRT/blob/main/LICENSE) · [Third-party notices](https://github.com/1CatAI/1CatRT/blob/main/NOTICE)
+- 仓库整体（含 AC922 新增内容）随 1CatRT 一并按 **Apache-2.0** 发布（见 `LICENSE` / `NOTICE`）；
+- AC922 新增的文档与脚本亦可按 **MIT** 使用（见 `LICENSE-AC922`），两者任选其一；
+- 模型权重：`RadixArk/Qwen4-35B-A3B-NVFP4`（由 NVIDIA Model Optimizer 量化的
+  `Qwen/Qwen4-35B-A3B` 衍生），Apache-2.0，见模型卡。

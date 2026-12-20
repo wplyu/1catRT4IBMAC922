@@ -79,6 +79,15 @@ pub fn compute_dynamic_prefix_gdn_slots_with_kv_floor(
     } else {
         base_slots
     };
+    // Operator cap: `ONECAT_GDN_PREFIX_SLOTS_MAX` lets a deployment trade spare GDN prefix
+    // snapshots for VRAM (e.g. the second MoE staging buffer on a 512k-context TP3 profile).
+    let slots = match std::env::var("ONECAT_GDN_PREFIX_SLOTS_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        Some(cap) => slots.min(cap.max(1)),
+        None => slots,
+    };
     let exact_bytes = slots.saturating_mul(per_slot);
     (slots, exact_bytes)
 }

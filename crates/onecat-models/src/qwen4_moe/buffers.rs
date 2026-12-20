@@ -153,11 +153,15 @@ pub(super) struct KvAndGdnCaches {
 pub(super) struct Qwen4KvBudgetArgs {
     pub usable_vram_bytes: usize,
     pub arena_bytes: usize,
+    /// VRAM staging buffer for one host-offloaded MoE layer expert shard (0 = no offload).
+    pub moe_stage_bytes: usize,
     pub tp_size: usize,
     pub dcp_size: usize,
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub local_q_heads: usize,
+    /// Padded q-head count for uneven-TP DCP scratch (`== local_q_heads` on even TP).
+    pub max_q_heads: usize,
     pub local_kv_heads: usize,
     pub head_dim: usize,
     pub block_size: usize,
@@ -299,7 +303,8 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         .max(1);
     let logits_bytes = max_logit_rows * a.vocab_size * 4;
     let hot_lm_bytes = if a.spec_steps > 0 {
-        let local_v = a.vocab_size / a.tp_size.max(1);
+        // Uneven TP (TP3: 82774/82772/82772) -> budget the largest rank.
+        let local_v = (a.vocab_size + a.tp_size.max(1) - 1) / a.tp_size.max(1);
         if a.hidden_size == 2560 {
             (local_v * a.hidden_size * 3) / 2
         } else {
@@ -313,13 +318,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         dcp_div,
         a.max_step_tokens,
         a.local_q_heads,
+        a.max_q_heads,
         a.head_dim,
     );
     // Load-time prepack delta: router/shared pack + TP4 1-hop HC packed weights (or TP1/2 M8)
     // + optional DFlash2 M8/aux/graphs (~480 MiB) + multi-tier spec graph node headroom (~48 MiB).
     let total_layers = a.num_kv_layers + a.num_gdn_layers;
     let moe_router_pack_bytes = total_layers * 1024 * 1024;
-    let hc_m8_pack_bytes = if a.use_hc {
+    let hc_m8_pack_bytes = if a.use_hc && super::pack::hc_m8_pack_enabled() {
         if a.tp_size == 4 {
             ((2 * total_layers + 3) * ((a.hidden_size * a.hidden_size) / 2 + 32 * 1024))
                 .min(512 * 1024 * 1024)
@@ -352,6 +358,7 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
         + moe_router_pack_bytes
         + hc_m8_pack_bytes
         + df_aux_pack_bytes
+        + a.moe_stage_bytes
         + runtime_graph_headroom;
 
     // Dynamically size GDN prefix snapshot pool from remaining post-base VRAM while preserving
@@ -383,7 +390,21 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
     let gdn_phys_vram_bytes = base_gdn_phys_bytes.saturating_add(prefix_gdn_budget_bytes);
     let avail_kv_bytes = free_vram_after_base.saturating_sub(prefix_gdn_budget_bytes);
     let max_indexable_blocks = (i32::MAX as usize) / a.block_size.max(1) - 1;
-    let total_kv_blocks = (avail_kv_bytes / total_per_block).min(max_indexable_blocks);
+    // With DCP every KV block costs `~1/dcp_div` of the VRAM (the arena only stores the blocks
+    // this rank owns), so an uncapped solve would just buy `dcp_div`-times more blocks and
+    // leave nothing for resident weights (measured: the indexer k caches are NOT sharded, so
+    // they would grow with the block count too). Cap the pool at what the configured max
+    // context needs plus headroom for prefix-cache / concurrent sequences.
+    let ctx_block_cap = if dcp_div > 1 && a.min_kv_tokens_for_ctx > 0 && a.block_size > 0 {
+        a.min_kv_tokens_for_ctx
+            .div_ceil(a.block_size)
+            .saturating_add(2048)
+    } else {
+        max_indexable_blocks
+    };
+    let total_kv_blocks = (avail_kv_bytes / total_per_block)
+        .min(max_indexable_blocks)
+        .min(ctx_block_cap);
     Qwen4KvBudgetResult {
         workspace_bytes,
         total_per_block,
@@ -408,6 +429,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
     top_k: i32,
     block_size: i32,
     local_q_heads: i32,
+    max_q_heads: i32,
     local_kv_heads: i32,
     head_dim: i32,
     use_hc: bool,
@@ -485,12 +507,14 @@ pub(super) fn alloc_kv_and_gdn_caches(
     };
     let mut budget = compute_qwen4_kv_budget(&Qwen4KvBudgetArgs {
         usable_vram_bytes: plan.vram.usable_vram_bytes as usize,
-        arena_bytes: arena.manifest.arena_bytes as usize,
+        arena_bytes: arena.arena_bytes().max(1),
+        moe_stage_bytes: arena.max_host_layer_stage_bytes(),
         tp_size,
         dcp_size,
         vocab_size: vocab_size as usize,
         hidden_size: hidden_size as usize,
         local_q_heads: local_q_heads as usize,
+        max_q_heads: max_q_heads as usize,
         local_kv_heads: local_kv_heads as usize,
         head_dim: head_dim as usize,
         block_size: block_size as usize,

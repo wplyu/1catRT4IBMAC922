@@ -364,6 +364,7 @@ impl Qwen4ExecView<'_> {
             }
         }
 
+        super::prof::mark_sub(stream, "qsa_proj");
         let score_bytes = (num_tokens as usize)
             * (max_blocks_per_seq as usize)
             * (sh.qsa_page_size_idx as usize)
@@ -435,7 +436,7 @@ impl Qwen4ExecView<'_> {
                         stream,
                     )?;
                 } else if score_bytes + 4096 <= ws_bytes
-                    && !((sh.tp_size == 2 || sh.tp_size == 4)
+                    && !((sh.tp_size >= 2)
                         && comm.is_some()
                         && num_tokens >= 256)
                 {
@@ -478,6 +479,7 @@ impl Qwen4ExecView<'_> {
                     )?;
                 }
             }
+            super::prof::mark_sub(stream, "qsa_idx");
             dcp.forward_attention(
                 sess,
                 comm,
@@ -649,7 +651,7 @@ impl Qwen4ExecView<'_> {
                         stream,
                     )?;
                 } else if score_bytes + 4096 <= ws_bytes
-                    && !((sh.tp_size == 2 || sh.tp_size == 4)
+                    && !((sh.tp_size >= 2)
                         && comm.is_some()
                         && num_tokens >= 256)
                 {
@@ -754,6 +756,7 @@ impl Qwen4ExecView<'_> {
             }
         }
 
+        super::prof::mark_sub(stream, "qsa_attn");
         if attn.q_gate_proj.is_some() && !gate_fused {
             ops_hc::sigmoid_mul_fp16(
                 DevicePtr::from_buf(&sc.d_attn_out),
@@ -791,6 +794,7 @@ impl Qwen4ExecView<'_> {
                 stream,
             )?;
         }
+        super::prof::mark_sub(stream, "qsa_oproj");
         Ok(attn_oproj_fused_qpn8)
     }
 }

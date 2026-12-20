@@ -14,7 +14,7 @@ use crate::blocks::{LayerCancelPacer, StepCancelContext, require_comm};
 
 use super::Qwen4MoeRank;
 use super::shared::{Qwen4ExecView, qwen4_allow_hc_1hop_tp4};
-use super::types::{HcWeights, Qwen4AttnBlock, TargetStepPtrs};
+use super::types::{HcWeights, MoeOrDenseMlp, Qwen4AttnBlock, TargetStepPtrs};
 
 impl Qwen4ExecView<'_> {
     /// Runs Qwen4 layers `[layer_start..layer_end)` with explicit step pointers and caller-owned
@@ -51,6 +51,7 @@ impl Qwen4ExecView<'_> {
         let sc = self.scratch;
         let ws_ptr = DeviceMutPtr::from_buf(&sc.d_workspace);
         let ws_bytes = sc.d_workspace.len();
+        let mut prof = super::prof::Prof::start(num_tokens);
         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
         let q_dim_local = sh.local_q_heads * sh.head_dim;
         let mut pacer = LayerCancelPacer::new(cancel, num_tokens);
@@ -59,6 +60,7 @@ impl Qwen4ExecView<'_> {
         if do_embed {
             self.run_target_embedding(comm, ptrs.token_ids, num_tokens, stream)?;
         }
+        prof.mark(stream, "embed");
 
         let num_layers = sh.layers.len();
 
@@ -121,6 +123,13 @@ impl Qwen4ExecView<'_> {
                 }
                 return Ok(false);
             }
+            // V1 (perf): start this layer's host-offloaded expert-shard staging copy now (copy
+            // stream) so it overlaps the hyper-connection, attention/GDN and all-reduce work
+            // instead of serialising in front of the MoE GEMM. Measured cost of the serialised
+            // copy at the 512k profile: 169.9 MB/layer ~ 3.3 ms/layer ~ 35% of a prefill forward.
+            if let MoeOrDenseMlp::Moe(stage_moe) = &sh.layers[i].mlp {
+                self.prefetch_moe_host_stage(sess, stage_moe, num_tokens, stream)?;
+            }
             // Layer-1 PLE runs BEFORE Layer 1's attn_hyper_connection.mix!
             if let (Some(ple), Some(ple_scratch)) = (sh.ple.as_deref(), self.ple_scratch)
                 && i == ple.layer_idx
@@ -143,6 +152,7 @@ impl Qwen4ExecView<'_> {
                 hc_inj_done = false;
                 hc_mix_done = false;
                 hc_mix_in_tap = None;
+                prof.mark(stream, "ple");
             }
             if sp_hc_eligible && i == sp_start_layer {
                 sp_hc_active = true;
@@ -280,8 +290,10 @@ impl Qwen4ExecView<'_> {
                 DeviceMutPtr::from_buf(&sc.d_hidden)
             };
 
+            prof.mark(stream, "attn_hc");
             let attn_oproj_fused_qpn8 = match &sh.layers[i].attn {
-                Qwen4AttnBlock::Gdn(gdn) => self.run_gdn_block(
+                Qwen4AttnBlock::Gdn(gdn) => {
+                    let r = self.run_gdn_block(
                     sess,
                     gdn,
                     attn_in_ptr,
@@ -294,8 +306,12 @@ impl Qwen4ExecView<'_> {
                     ws_ptr,
                     ws_bytes,
                     stream,
-                )?,
-                Qwen4AttnBlock::FullOrQsa(attn) => self.run_qsa_or_full_attn_block(
+                )?;
+                    prof.mark(stream, "gdn");
+                    r
+                }
+                Qwen4AttnBlock::FullOrQsa(attn) => {
+                    let r = self.run_qsa_or_full_attn_block(
                     sess,
                     comm,
                     attn,
@@ -313,8 +329,12 @@ impl Qwen4ExecView<'_> {
                     ws_ptr,
                     ws_bytes,
                     stream,
-                )?,
+                )?;
+                    prof.mark(stream, "attn_full");
+                    r
+                }
             };
+            prof.mark(stream, "attn");
 
             let mut mlp_in_ptr = DevicePtr::from_buf(&sc.d_hidden);
             if sh.use_hc {
@@ -406,6 +426,7 @@ impl Qwen4ExecView<'_> {
                 )?;
             }
 
+            prof.mark(stream, "ar_hc");
             let next_is_df_hyper_tap = df_uses_hyper_mean
                 && i + 1 < layer_end
                 && sh
@@ -467,6 +488,7 @@ impl Qwen4ExecView<'_> {
             hc_norm_done = post.hc_norm_done;
             hc_inj_done = post.hc_inj_done;
             hc_mix_in_tap = post.hc_mix_in_tap;
+            prof.mark(stream, "mlp");
             pacer.after_layer(i - layer_start, stream)?;
         }
         if pacer.check_before_head(layer_end.saturating_sub(layer_start)) {
@@ -533,6 +555,8 @@ impl Qwen4ExecView<'_> {
             )?;
         }
 
+        prof.mark(stream, "tail");
+        prof.dump(&format!("fwd r{}", sh.rank), num_tokens);
         Ok(true)
     }
 

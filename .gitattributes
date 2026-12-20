@@ -1,0 +1,8 @@
+# Keep the AC922 deployment material LF on every platform (scripts run on Linux).
+# Windows checkouts otherwise get CRLF, which breaks bash scripts.
+*.sh text eol=lf
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.service text eol=lf
+LICENSE* text eol=lf

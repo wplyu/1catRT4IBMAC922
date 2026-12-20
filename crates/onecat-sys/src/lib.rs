@@ -401,6 +401,113 @@ impl Drop for DeviceBuffer {
 }
 
 // ============================================================================
+// HostMappedBuffer (zero-copy page-locked host storage read by GPU kernels)
+// ============================================================================
+
+/// Page-locked AND device-mapped host buffer (`cudaHostAlloc(Mapped|Portable)`).
+///
+/// The host writes it with plain pread/memcpy through [`Self::as_mut_ptr`] (no H2D
+/// staging), while GPU kernels read the very same bytes through [`Self::device_ptr`]
+/// over NVLink2/PCIe (zero-copy). Used to keep MoE expert weight shards resident in
+/// node DRAM so the VRAM weight arena can shrink and the KV pool can grow.
+///
+/// # Allocation caveat (AC922 / V100)
+/// `cudaHostAlloc(Mapped)` also needs a small amount of *device* memory headroom to
+/// register the mapping; on a nearly full device it fails with `cudaErrorMemoryAllocation`
+/// even for 1 MiB. Allocate these before the KV cache/graph capture reserves VRAM.
+pub struct HostMappedBuffer {
+    sess_raw: ffi::OnecatSession,
+    host: *mut c_void,
+    dev: *mut c_void,
+    nbytes: usize,
+}
+
+unsafe impl Send for HostMappedBuffer {}
+// SAFETY: the loader fills the buffer once during weight load; afterwards every GPU
+// kernel only reads it, and no host writes happen after the load barrier.
+unsafe impl Sync for HostMappedBuffer {}
+
+impl HostMappedBuffer {
+    pub fn alloc(sess: &Session, nbytes: usize) -> Result<Self> {
+        if nbytes == 0 {
+            return Ok(Self {
+                sess_raw: sess.raw(),
+                host: ptr::null_mut(),
+                dev: ptr::null_mut(),
+                nbytes: 0,
+            });
+        }
+        let mut host: *mut c_void = ptr::null_mut();
+        let mut dev: *mut c_void = ptr::null_mut();
+        check(unsafe { ffi::onecat_host_mapped_alloc(nbytes, &mut host, &mut dev) })?;
+        Ok(Self {
+            sess_raw: sess.raw(),
+            host,
+            dev,
+            nbytes,
+        })
+    }
+
+    /// CPU address of the buffer (for pread / memcpy on the host side).
+    #[inline]
+    pub fn as_mut_ptr(&self) -> *mut c_void {
+        self.host
+    }
+
+    #[inline]
+    pub fn as_ptr(&self) -> *const c_void {
+        self.host as *const c_void
+    }
+
+    /// CUDA device address of the same bytes (zero-copy read path for kernels).
+    #[inline]
+    pub fn device_ptr(&self) -> *const c_void {
+        self.dev as *const c_void
+    }
+
+    #[inline]
+    pub fn device_mut_ptr(&self) -> *mut c_void {
+        self.dev
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.nbytes
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.nbytes == 0
+    }
+
+    /// Device-visible address of `byte_offset` (what kernels pass as a weight pointer).
+    #[inline]
+    pub fn offset_ptr(&self, byte_offset: usize) -> *const c_void {
+        debug_assert!(byte_offset <= self.nbytes);
+        unsafe { (self.dev as *const u8).add(byte_offset) as *const c_void }
+    }
+
+    /// Host address of `byte_offset` (what the loader preads into).
+    #[inline]
+    pub fn offset_mut_ptr(&self, byte_offset: usize) -> *mut c_void {
+        debug_assert!(byte_offset <= self.nbytes);
+        unsafe { (self.host as *mut u8).add(byte_offset) as *mut c_void }
+    }
+}
+
+impl Drop for HostMappedBuffer {
+    fn drop(&mut self) {
+        if !self.host.is_null() {
+            // The mapping is process-wide (Portable); free via the driver handle only.
+            let _ = self.sess_raw;
+            unsafe { ffi::onecat_host_mapped_free(self.host) };
+            self.host = ptr::null_mut();
+            self.dev = ptr::null_mut();
+        }
+    }
+}
+
+// ============================================================================
 // Stream & Event
 // ============================================================================
 

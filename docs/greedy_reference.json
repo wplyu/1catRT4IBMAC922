@@ -1,0 +1,38 @@
+{
+ "ok": {
+  "prompt": "Reply with the single word: ok",
+  "text": "ok",
+  "sha": "2689367b205c16ce",
+  "completion_tokens": 2
+ },
+ "math": {
+  "prompt": "Compute 137*241 and reply with only the number.",
+  "text": "33017",
+  "sha": "a0dccbfdd7f3993f",
+  "completion_tokens": 6
+ },
+ "prime": {
+  "prompt": "Which is the largest prime below 100? Reply with only the number.",
+  "text": "97",
+  "sha": "d6d824abba4afde8",
+  "completion_tokens": 3
+ },
+ "code": {
+  "prompt": "Write a Python function rev(s) that reverses a string. Output only the code.",
+  "text": "def rev(s):\n    return s[::-1]",
+  "sha": "fb497e981509e5e2",
+  "completion_tokens": 12
+ },
+ "prose": {
+  "prompt": "In two sentences, explain why NVLink helps GPU memory bandwidth.",
+  "text": "NVLink provides high-speed point-to-point connections between GPUs, allowing them to directly access each other's memory without routing traffic through the slower PCIe bus or system CPU memory. This dramatically increases the effective memory bandwidth available to a multi-GPU workload by enabling GPUs to share data at hundreds of gigabytes per second rather than being",
+  "sha": "77564c14788120bb",
+  "completion_tokens": 64
+ },
+ "zh": {
+  "prompt": "用一句话解释什么是混合专家模型（MoE）。",
+  "text": "混合专家模型（Mixture of Experts, MoE）是一种神经网络架构，它包含多个\"专家\"子网络，并通过一个门控网络（gating network）在每次推理时动态选择其中少数几个专家来处理输入，从而在不显著增加计算量的前提下大幅扩展模型的总参数量和表达能力。",
+  "sha": "71901ad3167290a2",
+  "completion_tokens": 64
+ }
+}

@@ -5,6 +5,7 @@ pub mod accel;
 pub mod backend;
 pub mod capabilities;
 mod capacity;
+pub(crate) use capacity::capacity_local_kv_heads;
 pub mod config;
 pub mod inkling2_layout;
 pub mod lane;

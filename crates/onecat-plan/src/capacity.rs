@@ -36,11 +36,21 @@ pub struct VramBudget {
 impl VramBudget {
     /// After loading the arena, count its bytes exactly once. Keep the pre-load limit even
     /// if other processes released memory, and never spend bytes a concurrent user took.
-    pub fn for_loaded_rank(&self, arena: u64, free_after_load: u64, block_size: usize) -> Self {
+    pub fn for_loaded_rank(
+        &self,
+        arena: u64,
+        host_offload_bytes: u64,
+        free_after_load: u64,
+        block_size: usize,
+    ) -> Self {
         let usable = self
             .usable_vram_bytes
             .min(free_after_load.saturating_add(arena));
-        let weights = arena.max(self.estimated_weights_bytes);
+        // `arena` is what actually sits in VRAM after load. When MoE expert shards were
+        // offloaded to device-mapped host DRAM, the pre-load estimate must shrink by exactly
+        // those bytes — otherwise the estimate would mask the VRAM the offload just freed.
+        let vram_estimate = self.estimated_weights_bytes.saturating_sub(host_offload_bytes);
+        let weights = arena.max(vram_estimate);
         let available = usable
             .saturating_sub(weights)
             .saturating_sub(self.activation_workspace_bytes)
@@ -105,7 +115,7 @@ impl VramBudget {
                     .num_kv_layers()
                     .div_ceil(config.pp_size.max(1))
                     .max(1) as u64;
-                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let local_kv_heads = capacity_local_kv_heads(model_cfg, config.tp_size) as u64;
                 let blk = block_size as u64;
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
@@ -126,7 +136,7 @@ impl VramBudget {
                     .max(conservative)
             }
             ModelFamily::Gemma4 => {
-                let local_kv_heads = (model_cfg.num_key_value_heads / config.tp_size).max(1) as u64;
+                let local_kv_heads = capacity_local_kv_heads(model_cfg, config.tp_size) as u64;
                 let blk = block_size as u64;
                 let kv_bpe_x2 = config.kv_codec.bytes_per_elem_x2() as u64;
                 let data_per_kv =
@@ -555,4 +565,25 @@ mod tests {
         };
         assert!(SM70ExecutionPlan::resolve(&cfg_impossible, &hw4, &model).is_err());
     }
+}
+
+/// Per-rank local KV-head count. Qwen4Moe under uneven TP replicates every KV head on each
+/// rank (TP3 / 2 KV heads -> 2), so the local GQA ratio stays integral.
+pub(crate) fn capacity_local_kv_heads(model_cfg: &ModelConfig, tp: usize) -> usize {
+    if matches!(model_cfg.family, ModelFamily::Qwen4Moe)
+        && let Ok(plan) = onecat_weights::tp3_shard::TpPlan::new(
+            model_cfg.num_attention_heads,
+            model_cfg.num_key_value_heads,
+            model_cfg.moe_intermediate_size,
+            model_cfg.shared_expert_intermediate_size,
+            model_cfg.vocab_size,
+            model_cfg.linear_num_key_heads,
+            model_cfg.linear_num_value_heads,
+            tp,
+            16,
+        )
+    {
+        return plan.kv(0).max(1);
+    }
+    (model_cfg.num_key_value_heads / tp.max(1)).max(1)
 }

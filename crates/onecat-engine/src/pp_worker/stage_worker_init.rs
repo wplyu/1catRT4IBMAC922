@@ -61,6 +61,9 @@ pub(super) fn stage_rank_init(
         chunk_bytes: 16 * 1024 * 1024,
         repack_qpn2: config.repack_qpn2_on_load,
         strict_plan: config.strict_plan,
+        offload_moe_layers: onecat_weights::loader::offload_moe_layers_from_env(
+            model_cfg.num_hidden_layers,
+        )?,
     };
     let _evictor = RankCacheEvictor::maybe_start(&config.pack_dir, rank, world_size);
     let arena = WeightArena::load_rank(

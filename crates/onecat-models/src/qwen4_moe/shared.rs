@@ -2,11 +2,14 @@
 // 1Cat-vLLM 2.0.0 — Shared immutable/disjoint-slot state, private scratch, and execution view
 // for Qwen4-MoE Main Path and Same-GPU Mini-PD Prefill Lane (safe Rust).
 
+use std::cell::Cell;
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{Result, bail};
 use onecat_ops::mem as ops_mem;
-use onecat_ops::{DeviceBuffer, DeviceMutPtr, DevicePtr, HcPeerPool, OnecatStream, Session};
+use onecat_ops::{
+    DeviceBuffer, DeviceMutPtr, DevicePtr, Event, HcPeerPool, OnecatStream, Session,
+};
 use onecat_plan::{AccelDecision, LmHeadAccelPolicy};
 use onecat_weights::WeightArena;
 
@@ -44,6 +47,8 @@ pub(super) struct Qwen4Shared {
     pub(super) norm_topk_prob: bool,
 
     pub(super) local_q_heads: i32,
+    /// Padded q-head count for uneven-TP DCP all-gathers (== `local_q_heads` on even TP).
+    pub(super) max_q_heads: i32,
     pub(super) local_kv_heads: i32,
     pub(super) head_dim: i32,
     pub(super) rotary_dim: i32,
@@ -106,6 +111,8 @@ pub(super) struct Qwen4ScratchConfig {
     pub(super) max_tokens: usize,
     pub(super) moe_decode_slots: usize,
     pub(super) workspace_bytes: usize,
+    /// VRAM staging bytes for one host-offloaded MoE layer's expert shard (0 = no offload).
+    pub(super) moe_stage_bytes: usize,
 }
 
 /// Private per-runner activation and workspace buffers.
@@ -146,6 +153,15 @@ pub(super) struct Qwen4Scratch {
     pub(super) d_shared_gate_logit: DeviceBuffer,
     pub(super) d_ones_f32: DeviceBuffer,
     pub(super) d_workspace: DeviceBuffer,
+    /// VRAM staging for one host-offloaded MoE layer's expert shard (prefill path).
+    pub(super) d_moe_stage: DeviceBuffer,
+    /// Copy-stream completion event for the async expert-shard staging prefetch (V1).
+    pub(super) moe_stage_done: Event,
+    /// Compute-stream fence keeping the stage buffer intact while the previous layer's GEMM
+    /// still reads it (V1).
+    pub(super) moe_stage_safe: Event,
+    /// True when the current layer's staging copy was already issued asynchronously (V1).
+    pub(super) moe_stage_prefetched: Cell<bool>,
 }
 
 impl Qwen4Scratch {
@@ -225,6 +241,10 @@ impl Qwen4Scratch {
             d_shared_gate_logit: sess.alloc_buffer(max_t * 2)?,
             d_ones_f32,
             d_workspace: sess.alloc_buffer(cfg.workspace_bytes)?,
+            d_moe_stage: sess.alloc_buffer(cfg.moe_stage_bytes)?,
+            moe_stage_done: Event::new(sess, false)?,
+            moe_stage_safe: Event::new(sess, false)?,
+            moe_stage_prefetched: Cell::new(false),
         })
     }
 }
@@ -344,6 +364,7 @@ impl Qwen4Shared {
             max_tokens,
             moe_decode_slots,
             workspace_bytes,
+            moe_stage_bytes: self._arena.max_host_layer_stage_bytes(),
         }
     }
 
